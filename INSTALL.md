@@ -4,7 +4,7 @@
 
 **推荐用法**：把整篇文档（或下面这个地址）交给 Operit2 的 AI，说一句「按这份安装说明帮我安装」，让它逐步执行并在每一步回报结果：
 
-- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md
+- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.0/INSTALL.md ）
 - 安装说明地址（English）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.en.md
 
 ## 0. 你需要的东西（全部）
@@ -18,6 +18,8 @@
 
 - 项目主页：https://github.com/OMOX563/operit-skill-distiller
 - 全部 Release：https://github.com/OMOX563/operit-skill-distiller/releases
+- Release 资产里直接有：`skill_distiller-v1.0.0.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
+- 纯英文仓库（English-only docs）：https://github.com/OMOX563/operit-skill-distiller-en
 
 ### 0.1 下载文件
 
@@ -29,9 +31,9 @@
 curl -L -o /sdcard/Download/skill_distiller-v1.0.0.toolpkg \
   https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.0/skill_distiller-v1.0.0.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
-  https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.0/SKILL.md
 curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
-  https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.0/skill-library-weekly-curator.json
 ```
 
 > 手机上的 GitHub 直连不稳定时，可在任意能访问 GitHub 的机器上下载后再传到手机；也可以用插件商店（0.3）只装插件，但 **Skill 仍必须按第 1 步手动安装**。

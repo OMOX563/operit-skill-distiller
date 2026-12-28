@@ -13,6 +13,8 @@
 | Chinese README | [`README.md`](README.md) |
 | Operit2 market | Search **Skill Distiller** / **经验沉淀器** in the Operit2 plugin store (entry ID: `package-com-operit2-skill-distiller-artifact-1-0-0`) |
 
+> **English-only repository**: https://github.com/OMOX563/operit-skill-distiller-en (docs only; all downloads come from this repo's release)
+
 ## ⚠️ The plugin and its companion Skill are tightly coupled — install all of them
 
 This is **not** a "drop in one toolpkg and you're done" plugin. The plugin and the companion Skill are one package:

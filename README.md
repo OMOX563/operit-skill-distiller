@@ -7,10 +7,12 @@
 | 项目仓库 | https://github.com/OMOX563/operit-skill-distiller |
 | 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.0 |
 | 插件成品 | `dist/skill_distiller-v1.0.0.toolpkg`（Release 资产同名） |
-| 配套 Skill | [`SKILL.md`](SKILL.md)（`skill_creator`） |
-| 工作流 JSON | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
+| Release 资产 | `skill_distiller-v1.0.0.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
+| 配套 Skill | [`SKILL.md`](SKILL.md)（`skill_creator`；Release 资产同名可直接下载） |
+| 工作流 JSON | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json)（Release 资产同名可直接下载） |
 | 安装说明 | 中文 [`INSTALL.md`](INSTALL.md) ・ English [`INSTALL.en.md`](INSTALL.en.md) |
 | English README | [`README.en.md`](README.en.md) |
+| 纯英文仓库 | https://github.com/OMOX563/operit-skill-distiller-en |
 | 插件商店 | Operit2 插件商店搜索「经验沉淀器」/「Skill Distiller」（条目 ID：package-com-operit2-skill-distiller-artifact-1-0-0） |
 
 ## ⚠️ 插件与配套 Skill 强关联：必须全部安装

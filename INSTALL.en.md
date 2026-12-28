@@ -7,6 +7,8 @@ This document is both human documentation and an **install script for the model*
 - Install guide (English): https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.en.md
 - Install guide (中文): https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md
 
+> **English-only repository**: https://github.com/OMOX563/operit-skill-distiller-en (docs only; all downloads come from this repo's release)
+
 ## 0. What you need (all of it)
 
 | Component | Where to get it | Required |
