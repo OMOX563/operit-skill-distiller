@@ -1,0 +1,229 @@
+{
+  "name": "技能库每周整理（Curator）",
+  "description": "每周日 04:00 检查插件内置经验沉淀技能库；达到阈值时在工作流会话中派 AI 按约束合并/归档/精简技能。低于 5 条且无异常时自动跳过。也可手动运行测试。",
+  "enabled": false,
+  "nodes": [
+    {
+      "id": "t_manual",
+      "name": "手动触发（测试）",
+      "description": "",
+      "position": {
+        "x": 40,
+        "y": 40
+      },
+      "type": "trigger",
+      "triggerType": "manual",
+      "triggerConfig": {}
+    },
+    {
+      "id": "t_sched",
+      "name": "每周日 04:00 定时",
+      "description": "",
+      "position": {
+        "x": 40,
+        "y": 180
+      },
+      "type": "trigger",
+      "triggerType": "schedule",
+      "triggerConfig": {
+        "cron_expression": "0 4 * * 0",
+        "enabled": "true",
+        "repeat": "true",
+        "schedule_type": "cron"
+      }
+    },
+    {
+      "id": "preflight",
+      "name": "检查技能库与候选",
+      "description": "读取技能库，判断是否需要启动 AI 整理，并生成自包含整理指令",
+      "position": {
+        "x": 280,
+        "y": 100
+      },
+      "type": "execute",
+      "actionType": "",
+      "actionConfig": {},
+      "jsCode": "const skills = await toolCall('skill_distiller:distilled_skill_list', {}); const arr = Array.isArray(skills) ? skills : []; const active = arr.filter(s => !s.archived && s.enabled !== false); const archived = arr.filter(s => s.archived || s.enabled === false); const suspicious = active.filter(s => s.suspicious === true); const failing = active.filter(s => s.outcomes && Number(s.outcomes.failure || 0) >= 2 && Number(s.outcomes.failure || 0) > Number(s.outcomes.success || 0)); const dupHints = []; for (let i = 0; i < active.length; i++) { for (let j = i + 1; j < active.length; j++) { const a = active[i], b = active[j]; const ta = new Set((a.tags || []).map(x => String(x).toLowerCase())); const tb = new Set((b.tags || []).map(x => String(x).toLowerCase())); let inter = 0; ta.forEach(x => { if (tb.has(x)) inter++; }); const union = ta.size + tb.size - inter; if (union > 0 && inter / union >= 0.5) dupHints.push(a.id + ' & ' + b.id + '（共享标签 ' + inter + ' 个）'); } } const shouldRun = active.length >= 5 || suspicious.length > 0 || failing.length > 0; const lines = []; lines.push('任务：整理 Operit2 插件「经验沉淀器」的内置技能库（skill_distiller 技能库）。'); lines.push('当前：活跃技能 ' + active.length + ' 条，已归档 ' + archived.length + ' 条。'); lines.push('步骤：'); lines.push('1. 先调用 skill_distiller:distilled_skill_list 获取最新列表，不要依赖旧摘要。'); lines.push('2. 对疑似重复或可疑技能，用 skill_distiller:distilled_skill_read（可传 names 批量，最多 5 个）通读全文后再判断。'); lines.push('3. 可做的整理（按收益选择，一次最多处理 3 项）：'); lines.push('   - 合并高度重叠或同一件事的技能：把独有要点用 skill_distiller:distilled_skill_patch 补进更常用或更完整的一个，再用 skill_distiller:distilled_skill_archive 归档另一个，写明原因。'); lines.push('   - 修复 suspicious=true 或失败反馈多的技能：用 patch 修正过时或错误步骤。'); lines.push('   - 精简明显冗余段落，补齐或校正 category/tags/description 的触发条件。'); lines.push('4. 约束：'); lines.push('   - 只使用 skill_distiller 的 distilled_skill_list/read/search/patch/save/archive 工具；不要用 operit_editor，也不要直接改文件。'); lines.push('   - 优先 distilled_skill_patch，不要整篇重写；只有技能整体误导或错误才用 distilled_skill_save。'); lines.push('   - 不删除技能，只归档；不确定就保留；不要归档 reads 较高的常用技能。'); lines.push('   - 不改环境变量/配置/代码，不动技能库外内容；不保存任何凭据。'); lines.push('   - 一次最多修改或归档 3 个技能，避免大改动。'); lines.push('5. 最后用 2–5 行中文回报：检查了几条、合并/归档/修改了谁及原因、剩余建议；没有可整理项就回复「无需整理」。'); if (suspicious.length) lines.push('可疑技能：' + suspicious.map(s => s.id).join('、')); if (failing.length) lines.push('失败反馈较多的技能：' + failing.map(s => s.id).join('、')); if (dupHints.length) lines.push('标签高度重合的候选（仅供参考，需读全文确认）：' + dupHints.join('；')); const prompt = lines.join(String.fromCharCode(10)); return JSON.stringify({shouldRun: shouldRun, active: active.length, archived: archived.length, reason: shouldRun ? 'meets curator threshold' : 'library small and healthy', prompt: prompt});"
+    },
+    {
+      "id": "ex_should",
+      "name": "是否需要整理",
+      "description": "",
+      "position": {
+        "x": 500,
+        "y": 60
+      },
+      "type": "extract",
+      "source": {
+        "nodeId": "preflight"
+      },
+      "mode": "JSON",
+      "expression": "$.shouldRun",
+      "group": 0,
+      "others": [],
+      "startIndex": 0,
+      "length": -1,
+      "randomMin": 0,
+      "randomMax": 100,
+      "randomStringLength": 8,
+      "randomStringCharset": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "useFixed": false,
+      "fixedValue": ""
+    },
+    {
+      "id": "cond_run",
+      "name": "达到整理条件",
+      "description": "",
+      "position": {
+        "x": 700,
+        "y": 100
+      },
+      "type": "condition",
+      "left": {
+        "nodeId": "ex_should"
+      },
+      "right": {
+        "value": "true"
+      },
+      "operator": "EQ"
+    },
+    {
+      "id": "ex_prompt",
+      "name": "整理指令",
+      "description": "",
+      "position": {
+        "x": 900,
+        "y": 100
+      },
+      "type": "extract",
+      "source": {
+        "nodeId": "preflight"
+      },
+      "mode": "JSON",
+      "expression": "$.prompt",
+      "group": 0,
+      "others": [],
+      "startIndex": 0,
+      "length": -1,
+      "randomMin": 0,
+      "randomMax": 100,
+      "randomStringLength": 8,
+      "randomStringCharset": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "useFixed": false,
+      "fixedValue": ""
+    },
+    {
+      "id": "start_svc",
+      "name": "启动聊天服务",
+      "description": "",
+      "position": {
+        "x": 1120,
+        "y": 100
+      },
+      "type": "execute",
+      "actionType": "start_chat_service",
+      "actionConfig": {
+        "initial_mode": {
+          "value": "WINDOW"
+        },
+        "keep_if_exists": {
+          "value": "true"
+        }
+      },
+      "jsCode": null
+    },
+    {
+      "id": "new_chat",
+      "name": "创建工作流会话",
+      "description": "",
+      "position": {
+        "x": 1340,
+        "y": 100
+      },
+      "type": "execute",
+      "actionType": "create_new_chat",
+      "actionConfig": {
+        "group": {
+          "value": "workflow"
+        },
+        "set_as_current_chat": {
+          "value": "true"
+        }
+      },
+      "jsCode": null
+    },
+    {
+      "id": "send_ai",
+      "name": "派发整理任务",
+      "description": "",
+      "position": {
+        "x": 1560,
+        "y": 100
+      },
+      "type": "execute",
+      "actionType": "send_message_to_ai",
+      "actionConfig": {
+        "message": {
+          "nodeId": "ex_prompt"
+        },
+        "persist_turn": {
+          "value": "true"
+        },
+        "runtime": {
+          "value": "floating"
+        }
+      },
+      "jsCode": null
+    }
+  ],
+  "connections": [
+    {
+      "id": "c1",
+      "sourceNodeId": "t_manual",
+      "targetNodeId": "preflight",
+      "condition": null
+    },
+    {
+      "id": "c2",
+      "sourceNodeId": "t_sched",
+      "targetNodeId": "preflight",
+      "condition": null
+    },
+    {
+      "id": "c3",
+      "sourceNodeId": "preflight",
+      "targetNodeId": "ex_should",
+      "condition": null
+    },
+    {
+      "id": "c4",
+      "sourceNodeId": "ex_should",
+      "targetNodeId": "cond_run",
+      "condition": null
+    },
+    {
+      "id": "c5",
+      "sourceNodeId": "cond_run",
+      "targetNodeId": "ex_prompt",
+      "condition": "true"
+    },
+    {
+      "id": "c6",
+      "sourceNodeId": "ex_prompt",
+      "targetNodeId": "start_svc",
+      "condition": null
+    },
+    {
+      "id": "c7",
+      "sourceNodeId": "start_svc",
+      "targetNodeId": "new_chat",
+      "condition": null
+    },
+    {
+      "id": "c8",
+      "sourceNodeId": "new_chat",
+      "targetNodeId": "send_ai",
+      "condition": null
+    }
+  ]
+}
