@@ -43,7 +43,7 @@ The plugin and the companion Skill are **tightly coupled**. Without `skill_creat
 ### 0.3 Installing from the Operit2 plugin store (plugin only)
 
 - Search: **Skill Distiller** (Chinese name **经验沉淀器**)
-- Entry ID: `{{MARKET_ENTRY_ID}}`
+- Entry ID: `package-com-operit2-skill-distiller-artifact-1-0-0`
 - Author: OMOX563
 - Tagline: Make Operit2 smarter the more you use it: Hermes-style automatic post-task review that distills reusable skills.
 

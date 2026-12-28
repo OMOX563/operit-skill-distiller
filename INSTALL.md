@@ -43,7 +43,7 @@ curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
 ### 0.3 从 Operit2 插件商店安装（只含插件本体）
 
 - 商店搜索：**经验沉淀器**（英文名 **Skill Distiller**）
-- 条目 ID：`{{MARKET_ENTRY_ID}}`
+- 条目 ID：`package-com-operit2-skill-distiller-artifact-1-0-0`
 - 作者：OMOX563
 - 简介：让 Operit2 越用越聪明：仿 Hermes 机制，在完成复杂任务后自动复盘并沉淀为可复用的 Skill。
 

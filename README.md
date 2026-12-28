@@ -11,7 +11,7 @@
 | 工作流 JSON | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
 | 安装说明 | 中文 [`INSTALL.md`](INSTALL.md) ・ English [`INSTALL.en.md`](INSTALL.en.md) |
 | English README | [`README.en.md`](README.en.md) |
-| 插件商店 | Operit2 插件商店搜索「经验沉淀器」/「Skill Distiller」（条目 ID：{{MARKET_ENTRY_ID}}） |
+| 插件商店 | Operit2 插件商店搜索「经验沉淀器」/「Skill Distiller」（条目 ID：package-com-operit2-skill-distiller-artifact-1-0-0） |
 
 ## ⚠️ 插件与配套 Skill 强关联：必须全部安装
 

@@ -11,7 +11,7 @@
 | Curator workflow | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
 | Install guide | English [`INSTALL.en.md`](INSTALL.en.md) ・ 中文 [`INSTALL.md`](INSTALL.md) |
 | Chinese README | [`README.md`](README.md) |
-| Operit2 market | Search **Skill Distiller** / **经验沉淀器** in the Operit2 plugin store (entry ID: `{{MARKET_ENTRY_ID}}`) |
+| Operit2 market | Search **Skill Distiller** / **经验沉淀器** in the Operit2 plugin store (entry ID: `package-com-operit2-skill-distiller-artifact-1-0-0`) |
 
 ## ⚠️ The plugin and its companion Skill are tightly coupled — install all of them
 
