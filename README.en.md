@@ -1,12 +1,15 @@
-# Operit2 Skill Distiller (经验沉淀器) · v1.0.0
+# Operit2 Skill Distiller (经验沉淀器) · v1.0.1
 
 > Make Operit2 smarter the more you use it: Hermes-style automatic post-task review that distills reusable skills.
+
+> **Version note**: the current public version is **v1.0.1**. v1.0.0 remains on GitHub Releases only — its store submission was auto-returned as `security-risk` (a false positive: `dist/lint.js` contains regex literals used to *detect* credentials/prompt injection, not real secrets), and re-submission requires a higher version, hence v1.0.1 with identical content.
+
 
 | Item | Value |
 | --- | --- |
 | Repository | https://github.com/OMOX563/operit-skill-distiller |
-| Latest release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.0 |
-| Plugin artifact | `dist/skill_distiller-v1.0.0.toolpkg` (same name as the release asset) |
+| Latest release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.1 |
+| Plugin artifact | `dist/skill_distiller-v1.0.1.toolpkg` (same name as the release asset) |
 | Companion Skill | [`SKILL.md`](SKILL.md) (`skill_creator`) |
 | Curator workflow | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
 | Install guide | English [`INSTALL.en.md`](INSTALL.en.md) ・ 中文 [`INSTALL.md`](INSTALL.md) |
@@ -21,7 +24,7 @@ This is **not** a "drop in one toolpkg and you're done" plugin. The plugin and t
 
 | Component | File / source | Required | If missing |
 | --- | --- | --- | --- |
-| Plugin `com.operit2.skill_distiller` (subpackage `skill_distiller`) | `dist/skill_distiller-v1.0.0.toolpkg` | **Required** | Nothing works |
+| Plugin `com.operit2.skill_distiller` (subpackage `skill_distiller`) | `dist/skill_distiller-v1.0.1.toolpkg` | **Required** | Nothing works |
 | Companion Skill `skill_creator` | [`SKILL.md`](SKILL.md) | **Required (tightly coupled)** | The subagent falls back to the plugin's short built-in rules: the review flow is incomplete and the quality of distilled/maintained skills drops noticeably |
 | Official subagent plugin `com.operit.subagents ≥ 0.1.7` | Plugin store / package manager | **Required** | No review subagent can be spawned; jobs end as `failed` |
 | Curator workflow | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | Recommended | You can still trigger curation manually or let the AI tidy the library; it just won't run weekly |
@@ -38,15 +41,15 @@ The mechanism imitates **Hermes Agent's skill distillation**: task ends → spaw
 
 1. Make sure the official subagent plugin `com.operit.subagents ≥ 0.1.7` is installed and enabled.
 2. Install the meta skill `skill_creator`: put `SKILL.md` at `<skills_dir>/skill_creator/SKILL.md` and set `visible true` (**do not skip**).
-3. Import `dist/skill_distiller-v1.0.0.toolpkg` and enable `com.operit2.skill_distiller`.
+3. Import `dist/skill_distiller-v1.0.1.toolpkg` and enable `com.operit2.skill_distiller`.
 4. Verify: `skill_distill_status` returns `config`; the toolbox shows **经验沉淀技能库 (Distilled Skill Library)**.
 5. Optional but recommended: import the Curator workflow, review its nodes, enable it (runs every Sunday 04:00).
 
 > Prefer to let the AI do it? Hand the whole of [`INSTALL.en.md`](INSTALL.en.md) (or [`INSTALL.md`](INSTALL.md)) to Operit2's AI and say "install this following the guide". Every step is written as `operit_editor` / `workflow` commands the model can run directly.
 
-## What's in v1.0.0
+## What's in v1.0.1
 
-- Plugin: `com.operit2.skill_distiller` v1.0.0 (`installation_scope: space`, API `2.0.1`, subpackage `skill_distiller` exposes 12 model tools and 9 environment variables)
+- Plugin: `com.operit2.skill_distiller` v1.0.1 (`installation_scope: space`, API `2.0.1`, subpackage `skill_distiller` exposes 12 model tools and 9 environment variables)
 - Companion Skill: `skill_creator` (subagent review flow + the "proactive distillation" judgment and maintenance rules for the main AI)
 - Workflow: `技能库每周整理（Curator）` — manual trigger + weekly Sunday 04:00 (cron `0 4 * * 0`); skips automatically when the library is small and healthy, otherwise dispatches an AI session with strict curation constraints
 - Docs: Chinese README, English README (this file), `INSTALL.md`, `INSTALL.en.md`

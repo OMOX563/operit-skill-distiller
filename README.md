@@ -1,13 +1,16 @@
-# Operit2 Skill Distiller（经验沉淀器）· v1.0.0
+# Operit2 Skill Distiller（经验沉淀器）· v1.0.1
 
 > 让 Operit2 越用越聪明：仿 Hermes 机制，在完成复杂任务后自动复盘并沉淀为可复用的 Skill。
+
+> 版本说明：当前公开版本 **v1.0.1**。v1.0.0 仍保留在 GitHub Release（内容相同，仅版本号 +1）；v1.0.0 提交插件商店时被自动审核以 `security-risk` 误判退回（包内 `dist/lint.js` 含用于检测凭据/提示注入的正则字面量，并非真实凭据），复审需提交更高版本号，故发 v1.0.1。
+
 
 | 项目 | 值 |
 | --- | --- |
 | 项目仓库 | https://github.com/OMOX563/operit-skill-distiller |
-| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.0 |
-| 插件成品 | `dist/skill_distiller-v1.0.0.toolpkg`（Release 资产同名） |
-| Release 资产 | `skill_distiller-v1.0.0.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
+| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.1 |
+| 插件成品 | `dist/skill_distiller-v1.0.1.toolpkg`（Release 资产同名） |
+| Release 资产 | `skill_distiller-v1.0.1.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
 | 配套 Skill | [`SKILL.md`](SKILL.md)（`skill_creator`；Release 资产同名可直接下载） |
 | 工作流 JSON | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json)（Release 资产同名可直接下载） |
 | 安装说明 | 中文 [`INSTALL.md`](INSTALL.md) ・ English [`INSTALL.en.md`](INSTALL.en.md) |
@@ -21,7 +24,7 @@
 
 | 组件 | 文件 / 来源 | 是否必需 | 缺失后果 |
 | --- | --- | --- | --- |
-| 插件 `com.operit2.skill_distiller`（子包 `skill_distiller`） | `dist/skill_distiller-v1.0.0.toolpkg` | **必需** | 没有任何功能 |
+| 插件 `com.operit2.skill_distiller`（子包 `skill_distiller`） | `dist/skill_distiller-v1.0.1.toolpkg` | **必需** | 没有任何功能 |
 | 配套 Skill `skill_creator` | [`SKILL.md`](SKILL.md) | **必需（强关联）** | 子代理只能退回插件内嵌兜底规则：复盘流程不完整，沉淀与维护质量明显下降 |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** | 无法派发复盘子代理，任务最终 `failed` |
 | 技能库整理工作流（Curator） | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | 推荐 | 仍可手动触发或让 AI 自行整理，只是不会每周自动整理 |
@@ -38,15 +41,15 @@
 
 1. 确认官方子代理插件 `com.operit.subagents ≥ 0.1.7` 已安装并启用。
 2. 安装元技能 `skill_creator`：把 `SKILL.md` 放到 `<skills_dir>/skill_creator/SKILL.md` 并设 `visible true`（**这一步不能省**）。
-3. 导入 `dist/skill_distiller-v1.0.0.toolpkg`，启用 `com.operit2.skill_distiller`。
+3. 导入 `dist/skill_distiller-v1.0.1.toolpkg`，启用 `com.operit2.skill_distiller`。
 4. 校验：`skill_distill_status` 能返回 `config`；工具箱出现「经验沉淀技能库」。
 5. 可选但推荐：导入工作流 JSON → 检查节点 → 启用（每周日 04:00 整理技能库）。
 
 > 不想自己动手？把 [`INSTALL.md`](INSTALL.md)（或 [`INSTALL.en.md`](INSTALL.en.md)）整篇交给 Operit2 的 AI，说「按这份安装说明帮我安装」。文档里每一步都写成了模型可直接执行的 `operit_editor` / `workflow` 命令。
 
-## v1.0.0 包含什么
+## v1.0.1 包含什么
 
-- 插件：`com.operit2.skill_distiller` v1.0.0（`installation_scope: space`，API `2.0.1`，子包 `skill_distiller` 提供 12 个模型工具、声明 9 个环境变量）
+- 插件：`com.operit2.skill_distiller` v1.0.1（`installation_scope: space`，API `2.0.1`，子包 `skill_distiller` 提供 12 个模型工具、声明 9 个环境变量）
 - 配套 Skill：`skill_creator`（子代理复盘流程 + 主 AI 主动沉淀的判断与维护规则）
 - 工作流：`技能库每周整理（Curator）` —— 手动触发 + 每周日 04:00（cron `0 4 * * 0`）；活跃技能 < 5 条且无「可疑技能 / 失败反馈多」时自动跳过，达标时在工作流会话里派 AI 按约束合并 / 归档 / 精简
 - 文档：中文 README（本文件）、[English README](README.en.md)、中文 [INSTALL.md](INSTALL.md)、[INSTALL.en.md](INSTALL.en.md)
