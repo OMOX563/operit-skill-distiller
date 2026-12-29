@@ -1,39 +1,39 @@
-# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.0.1
+# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.0.2
 
 这份文档既是给人看的说明，也是**给模型执行的安装脚本**：每一步都写成了 `operit_editor` / `workflow` 可直接执行的命令。
 
 **推荐用法**：把整篇文档（或下面这个地址）交给 Operit2 的 AI，说一句「按这份安装说明帮我安装」，让它逐步执行并在每一步回报结果：
 
-- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/INSTALL.md ）
+- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/INSTALL.md ）
 - 安装说明地址（English）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.en.md
 
 ## 0. 你需要的东西（全部）
 
 | 组件 | 从哪来 | 必需 |
 | --- | --- | --- |
-| 插件 `skill_distiller-v1.0.1.toolpkg` | Release：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/skill_distiller-v1.0.1.toolpkg<br>或插件商店（见 0.3） | **必需** |
+| 插件 `skill_distiller-v1.0.2.toolpkg` | Release：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/skill_distiller-v1.0.2.toolpkg<br>或插件商店（见 0.3） | **必需** |
 | 配套 Skill `SKILL.md`（`skill_creator`） | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md | **必需（与插件强关联）** |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** |
 | 工作流 `workflows/skill-library-weekly-curator.json` | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json | 推荐（每周自动整理技能库） |
 
 - 项目主页：https://github.com/OMOX563/operit-skill-distiller
 - 全部 Release：https://github.com/OMOX563/operit-skill-distiller/releases
-- Release 资产里直接有：`skill_distiller-v1.0.1.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
+- Release 资产里直接有：`skill_distiller-v1.0.2.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
 - 纯英文仓库（English-only docs）：https://github.com/OMOX563/operit-skill-distiller-en
 
 ### 0.1 下载文件
 
-人类：浏览器打开 Release 页面，下载 `skill_distiller-v1.0.1.toolpkg` 和 `SKILL.md` 到手机（如 `/sdcard/Download/`）。
+人类：浏览器打开 Release 页面，下载 `skill_distiller-v1.0.2.toolpkg` 和 `SKILL.md` 到手机（如 `/sdcard/Download/`）。
 
 模型：可以用终端直接下载：
 
 ```bash
-curl -L -o /sdcard/Download/skill_distiller-v1.0.1.toolpkg \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/skill_distiller-v1.0.1.toolpkg
+curl -L -o /sdcard/Download/skill_distiller-v1.0.2.toolpkg \
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/skill_distiller-v1.0.2.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/SKILL.md
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/SKILL.md
 curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/skill-library-weekly-curator.json
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/skill-library-weekly-curator.json
 ```
 
 > 手机上的 GitHub 直连不稳定时，可在任意能访问 GitHub 的机器上下载后再传到手机；也可以用插件商店（0.3）只装插件，但 **Skill 仍必须按第 1 步手动安装**。
@@ -130,13 +130,13 @@ args: ["package","show","com.operit2.skill_distiller"]   # 看子包 skill_disti
 ## 5. 查看与管理：工具箱 → 经验沉淀技能库
 
 - 列表：每条显示 id、版本、是否启用、description、更新时间；右上角刷新按钮重新读取。
-- 开关：列表或详情里切换「注入系统提示」——启用的技能会以一行 `id : description` 追加到系统提示，模型命中时可调用 `distilled_skill_read` 读全文；停用则不注入。
+- 开关：列表或详情里切换「注入系统提示」——启用的技能会以一行 `id : description` 追加到系统提示，模型命中时可调用 `distilled_skill_read` 读全文；**停用后不再自动注入系统提示（不会出现在系统提示目录里），但模型仍可用 `distilled_skill_search` / `distilled_skill_read` 主动搜索和读取这条技能**；要彻底退出请用「归档技能」或删除。
 - 详情：点卡片进入，查看触发描述与完整正文、来源会话标题、更新时间；底部「删除技能」需要再点一次确认。
 - 详情页另有：类别/标签、读取次数与最近使用时间、附件清单（references/templates/scripts/assets）、历史版本列表（「恢复此版」一键回滚）、「归档技能 / 恢复归档」、两步确认删除。
 - 新徽标与卡片：列表/详情会显示「仅在平台生效 / 需要工具可用」条件（不满足时不会注入系统提示，搜索默认也不返回，传 `include_unavailable` 可临时查看）；「任务反馈」卡片显示成功/失败/未判定次数与最近结果，失败次数 ≥ 成功次数时标「可疑」；列表的「读取 N 次」只统计主模型读取，不含沉淀子代理的复盘读取。
 - 候选技能：每轮用户提问会在系统提示目录顶部多一行「候选技能（与本次提问相关，可优先 distilled_skill_read 查看）：id1、id2」；想让 AI 一次读多个技能可让它在 `distilled_skill_read` 里传 `names:"a,b"`（≤5 个）。
 - 模型侧入口：`distilled_skill_list` / `distilled_skill_search`（关键词/标签/类别）/ `distilled_skill_read`（`path` 读附件、累计读取次数）/ `distilled_skill_patch`（默认局部更新）/ `distilled_skill_save` / `distilled_skill_file_write|delete` / `distilled_skill_restore` / `distilled_skill_archive`；子代理翻页用 `distilled_chat_page`。
-- 内容规则：正文默认 ≤6000 字（`SKILL_DISTILLER_MAX_CONTENT_CHARS` 可调 1000–12000）；附件单文件 ≤3000 字、每技能 ≤8 个、合计默认 ≤6000 字（`SKILL_DISTILLER_MAX_FILES_TOTAL_CHARS` 可调 500–12000）；历史默认留 2 版（`SKILL_DISTILLER_MAX_HISTORY` 0–5，0 关闭；200KB 全局兜底）；写入前自动安全检查（明文密码/令牌/手机号/身份证/私钥/提示注入语句直接拒绝并返回原因），质量警告（缺小节、相似、PR/issue 痕迹等）在工具返回值 `warnings` 里。
+- 内容规则：正文默认 ≤6000 字（`SKILL_DISTILLER_MAX_CONTENT_CHARS` 可调 1000–12000）；附件单文件 ≤3000 字、每技能 ≤8 个、合计默认 ≤6000 字（`SKILL_DISTILLER_MAX_FILES_TOTAL_CHARS` 可调 500–12000）；历史默认留 2 版（`SKILL_DISTILLER_MAX_HISTORY` 0–5，0 关闭；200KB 全局兜底）；写入前自动安全检查（明文密码/令牌/手机号/身份证/私钥/提示注入语句直接拒绝并返回原因；**技能名、标签、类别与附件路径同样受这套检查约束**），质量警告（缺小节、相似、PR/issue 痕迹等）在工具返回值 `warnings` 里。
 
 ## 6. 排查
 
@@ -165,7 +165,7 @@ args: ["package","show","com.operit2.skill_distiller"]   # 看子包 skill_disti
 - 不用翻宿主日志也能排障：`skill_distill_status({include_logs: true, log_limit: 50})` 会返回最近的内存日志行（最近 200 行环形缓冲）；要更细的原始事件再开 `SKILL_DISTILLER_DEBUG=true`。
 - 安全拒绝：保存返回 `saved:false` 且 `error` 以「内容未通过安全检查」开头（`blockers` 列原因）——把凭据换成 `<占位符>`、删掉提示注入式语句后重试；质量警告不阻止保存，可按 `warnings` 用 `distilled_skill_patch` 补一个小节或合并进相似技能。
 - 无法「移到空间」/ client.log 出现 `only supports device installation scope`：装的是旧 `device` 范围的包，用新包（`installation_scope: "space"`）覆盖导入；数据文件不需要手工搬动，本地 prefs 仍在 device 目录、空间库仍在 space 目录。
-- 跨设备同步没生效：先确认两台设备在同一个空间且已开启文件同步；日志过滤 `[skill_distiller]` 看 `sync  pushed/pulled` 是否出现，`space-read-failed`/`space-write-failed` 表示宿主文件接口或权限问题（此时自动本地模式）；`space-corrupt` 表示空间文件被破坏，下一次写入会覆盖修复。`skill_distill_status` 的 `config` 里能看当前各预算值。
+- 跨设备同步没生效：先确认两台设备在同一个空间且已开启文件同步；日志过滤 `[skill_distiller]` 看 `sync  pushed/pulled` 是否出现，`space-read-failed`/`space-write-failed` 表示宿主文件接口或权限问题（此时只写本机，`push-skipped-local-only` 表示已读失败、暂不推共享文件，等下次读取+合并成功后才推送）；`space-corrupt` 表示空间文件无法解析，同样暂停推送并保留本机内容，需要时删除该共享文件后再同步。`skill_distill_status` 的 `config` 里能看当前各预算值。
 - 目录里看不到某个技能：检查它是否启用、未归档、`platforms`（如仅 windows 的技能在 android 不显示）、`requires_tools`（所需工具当前请求里不可用时不显示）；用 `distilled_skill_search({query, include_unavailable: "true"})` 或 `distilled_skill_list` 可绕开过滤确认它还在。
 
 ## 7. 可选但推荐：导入「技能库每周整理（Curator）」工作流

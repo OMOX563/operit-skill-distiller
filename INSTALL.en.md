@@ -1,4 +1,4 @@
-# Install Guide · Operit2 Skill Distiller (经验沉淀器) v1.0.1
+# Install Guide · Operit2 Skill Distiller (经验沉淀器) v1.0.2
 
 This document is both human documentation and an **install script for the model**: every step is written as `operit_editor` / `workflow` commands that Operit2's AI can execute directly.
 
@@ -13,7 +13,7 @@ This document is both human documentation and an **install script for the model*
 
 | Component | Where to get it | Required |
 | --- | --- | --- |
-| Plugin `skill_distiller-v1.0.1.toolpkg` | Release: https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/skill_distiller-v1.0.1.toolpkg (or the Operit2 market, see 0.3) | **Required** |
+| Plugin `skill_distiller-v1.0.2.toolpkg` | Release: https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/skill_distiller-v1.0.2.toolpkg (or the Operit2 market, see 0.3) | **Required** |
 | Companion Skill `SKILL.md` (`skill_creator`) | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md | **Required (tightly coupled with the plugin)** |
 | Official subagent plugin `com.operit.subagents ≥ 0.1.7` | Plugin store / package manager | **Required** |
 | Curator workflow `workflows/skill-library-weekly-curator.json` | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json | Recommended (weekly curation) |
@@ -23,13 +23,13 @@ This document is both human documentation and an **install script for the model*
 
 ### 0.1 Download the files
 
-Humans: open the release page in a browser and download `skill_distiller-v1.0.1.toolpkg` and `SKILL.md` to the phone (e.g. `/sdcard/Download/`).
+Humans: open the release page in a browser and download `skill_distiller-v1.0.2.toolpkg` and `SKILL.md` to the phone (e.g. `/sdcard/Download/`).
 
 Models: use the terminal:
 
 ```bash
-curl -L -o /sdcard/Download/skill_distiller-v1.0.1.toolpkg \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.1/skill_distiller-v1.0.1.toolpkg
+curl -L -o /sdcard/Download/skill_distiller-v1.0.2.toolpkg \
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.2/skill_distiller-v1.0.2.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
   https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md
 curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
@@ -70,7 +70,7 @@ Have Operit2's AI use `operit_editor`:
 Have the AI run:
 
 ```
-args: ["package","import","/sdcard/Download/skill_distiller-v1.0.1.toolpkg"]
+args: ["package","import","/sdcard/Download/skill_distiller-v1.0.2.toolpkg"]
 args: ["package","enable","com.operit2.skill_distiller"]
 args: ["package","list"]                                  # confirm enabled: true
 args: ["package","show","com.operit2.skill_distiller"]    # see subpackage skill_distiller and tool names
@@ -122,10 +122,10 @@ Values are re-read on every tick (~1 minute), so saving takes effect immediately
 ## 5. Browse & manage: toolbox → 经验沉淀技能库
 
 - List: id, version, enabled, description, updated time; refresh button.
-- Toggle: enable/disable prompt injection per skill.
+- Toggle: enable/disable prompt injection per skill. Disabling only stops the automatic injection into the system prompt (the skill leaves the prompt catalog), but **the model can still search and read it on purpose with `distilled_skill_search` / `distilled_skill_read`**; archive or delete to retire it completely.
 - Detail: trigger description, full body, source chat, updated time, category/tags, read count, attachments, history versions ("restore this version"), archive toggle, two-step delete, outcome feedback card with a "suspicious" badge, platform/tool requirement badges.
 - Candidate skills: each user turn adds a line "候选技能（与本次提问相关）" above the catalog; ask the AI to read several at once with `distilled_skill_read({names:"a,b"})` (≤5).
-- Content rules: body ≤6000 chars default; attachments ≤3000 chars per file, ≤8 files, ≤6000 chars total default; history 2 snapshots default; safety blockers and quality warnings are returned in the tool result.
+- Content rules: body ≤6000 chars default; attachments ≤3000 chars per file, ≤8 files, ≤6000 chars total default; history 2 snapshots default; safety blockers and quality warnings are returned in the tool result. The safety scan also covers the skill name, tags, category and attachment paths (the same rules as the body).
 
 ## 6. Troubleshooting
 
@@ -134,8 +134,8 @@ Values are re-read on every tick (~1 minute), so saving takes effect immediately
 - Library cluttered: make sure you run the new package + new `SKILL.md` (older prompts forced saves without value judgment). Delete or disable junk entries in the library page.
 - Logs: `operit_editor args: ["log","package"]`, filter `[skill_distiller]`; or `skill_distill_status({include_logs:true, log_limit:50})`. Set `SKILL_DISTILLER_DEBUG=true` for raw events.
 - Safety rejection: `saved:false` with an error starting with 内容未通过安全检查 — replace credentials with `<placeholder>` and remove prompt-injection phrases.
-- Space sync not working: confirm both devices share the space with file sync on; look for `sync pushed/pulled` in the logs; `space-read-failed` / `space-write-failed` mean the host file API/permission failed (falls back to local).
-- A skill missing from the catalog: check enabled/archived/`platforms`/`requires_tools`; `distilled_skill_search({query, include_unavailable:"true"})` or `distilled_skill_list` bypass the filter.
+- Space sync not working: confirm both devices share the space with file sync on; look for `sync pushed/pulled` in the logs; `space-read-failed` / `space-write-failed` mean the host file API/permission failed (changes stay local-only; `push-skipped-local-only` means a failed read blocked the push until a later read+merge succeeds); `space-corrupt` means the shared file is unparseable (push is paused, local data kept — delete the shared file to resync).
+- A skill missing from the catalog: check disabled/archived/`platforms`/`requires_tools` (disabled only stops auto-injection — the model can still search/read it); `distilled_skill_search({query, include_unavailable:"true"})` or `distilled_skill_list` bypass the filter.
 
 ## 7. Optional but recommended: import the "weekly library curation (Curator)" workflow
 

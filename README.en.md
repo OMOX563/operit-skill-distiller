@@ -1,15 +1,15 @@
-# Operit2 Skill Distiller (经验沉淀器) · v1.0.1
+# Operit2 Skill Distiller (经验沉淀器) · v1.0.2
 
 > Make Operit2 smarter the more you use it: Hermes-style automatic post-task review that distills reusable skills.
 
-> **Version note**: the current public version is **v1.0.1**. v1.0.0 remains on GitHub Releases only — its store submission was auto-returned as `security-risk` (a false positive: `dist/lint.js` contains regex literals used to *detect* credentials/prompt injection, not real secrets), and re-submission requires a higher version, hence v1.0.1 with identical content.
+> **Version note**: the current public version is **v1.0.2**. v1.0.2 fixes the three issues raised by Operit2 plugin-market review: ① the safety scan now also covers the skill name, tags, category and attachment paths (previously description/body/attachment content only); ② when the shared space file cannot be read or parsed, changes stay local-only until a later read+merge succeeds (previously it could overwrite skills another device had just synced); ③ the disabled-skill hint now says "no longer auto-injected; the model can still search and read it" (previously "the model cannot see it"). v1.0.0 / v1.0.1 remain on GitHub Releases — their store submissions were auto-returned as security-risk (a false positive: dist/lint.js holds regex literals used to detect credentials/prompt injection, not real secrets), and re-submission requires a higher version.
 
 
 | Item | Value |
 | --- | --- |
 | Repository | https://github.com/OMOX563/operit-skill-distiller |
-| Latest release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.1 |
-| Plugin artifact | `dist/skill_distiller-v1.0.1.toolpkg` (same name as the release asset) |
+| Latest release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.2 |
+| Plugin artifact | `dist/skill_distiller-v1.0.2.toolpkg` (same name as the release asset) |
 | Companion Skill | [`SKILL.md`](SKILL.md) (`skill_creator`) |
 | Curator workflow | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
 | Install guide | English [`INSTALL.en.md`](INSTALL.en.md) ・ 中文 [`INSTALL.md`](INSTALL.md) |
@@ -24,7 +24,7 @@ This is **not** a "drop in one toolpkg and you're done" plugin. The plugin and t
 
 | Component | File / source | Required | If missing |
 | --- | --- | --- | --- |
-| Plugin `com.operit2.skill_distiller` (subpackage `skill_distiller`) | `dist/skill_distiller-v1.0.1.toolpkg` | **Required** | Nothing works |
+| Plugin `com.operit2.skill_distiller` (subpackage `skill_distiller`) | `dist/skill_distiller-v1.0.2.toolpkg` | **Required** | Nothing works |
 | Companion Skill `skill_creator` | [`SKILL.md`](SKILL.md) | **Required (tightly coupled)** | The subagent falls back to the plugin's short built-in rules: the review flow is incomplete and the quality of distilled/maintained skills drops noticeably |
 | Official subagent plugin `com.operit.subagents ≥ 0.1.7` | Plugin store / package manager | **Required** | No review subagent can be spawned; jobs end as `failed` |
 | Curator workflow | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | Recommended | You can still trigger curation manually or let the AI tidy the library; it just won't run weekly |
@@ -41,15 +41,15 @@ The mechanism imitates **Hermes Agent's skill distillation**: task ends → spaw
 
 1. Make sure the official subagent plugin `com.operit.subagents ≥ 0.1.7` is installed and enabled.
 2. Install the meta skill `skill_creator`: put `SKILL.md` at `<skills_dir>/skill_creator/SKILL.md` and set `visible true` (**do not skip**).
-3. Import `dist/skill_distiller-v1.0.1.toolpkg` and enable `com.operit2.skill_distiller`.
+3. Import `dist/skill_distiller-v1.0.2.toolpkg` and enable `com.operit2.skill_distiller`.
 4. Verify: `skill_distill_status` returns `config`; the toolbox shows **经验沉淀技能库 (Distilled Skill Library)**.
 5. Optional but recommended: import the Curator workflow, review its nodes, enable it (runs every Sunday 04:00).
 
 > Prefer to let the AI do it? Hand the whole of [`INSTALL.en.md`](INSTALL.en.md) (or [`INSTALL.md`](INSTALL.md)) to Operit2's AI and say "install this following the guide". Every step is written as `operit_editor` / `workflow` commands the model can run directly.
 
-## What's in v1.0.1
+## What's in v1.0.2
 
-- Plugin: `com.operit2.skill_distiller` v1.0.1 (`installation_scope: space`, API `2.0.1`, subpackage `skill_distiller` exposes 12 model tools and 9 environment variables)
+- Plugin: `com.operit2.skill_distiller` v1.0.2 (`installation_scope: space`, API `2.0.1`, subpackage `skill_distiller` exposes 12 model tools and 9 environment variables)
 - Companion Skill: `skill_creator` (subagent review flow + the "proactive distillation" judgment and maintenance rules for the main AI)
 - Workflow: `技能库每周整理（Curator）` — manual trigger + weekly Sunday 04:00 (cron `0 4 * * 0`); skips automatically when the library is small and healthy, otherwise dispatches an AI session with strict curation constraints
 - Docs: Chinese README, English README (this file), `INSTALL.md`, `INSTALL.en.md`
@@ -95,7 +95,7 @@ Some Operit2 builds report `currentTurnToolInvocationCount` and `currentSessionT
 - **Versioning & idempotency**: same-name saves bump the version; identical content returns `unchanged`.
 - **Validation**: name `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; description non-empty ≤300 chars; content non-empty ≤6000 chars (legacy 8000-char entries stay readable until rewritten); max 40 skills.
 - **Skimmable reminders**: created / updated / unchanged push action + skill id + version; "not worth distilling" stays silent.
-- **Skills are reusable by the AI**: `registerSystemPromptComposeHook` appends a compact catalog of **enabled** skills (≤12 entries, ≤1600 chars) to the system prompt; when the scenario matches, the model calls `distilled_skill_read` and follows the full text. Toggle a skill off in the library UI to drop it from the prompt immediately.
+- **Skills are reusable by the AI**: `registerSystemPromptComposeHook` appends a compact catalog of **enabled** skills (≤12 entries, ≤1600 chars) to the system prompt; when the scenario matches, the model calls `distilled_skill_read` and follows the full text. Toggle a skill off in the library UI to drop it from the prompt immediately — note that disabling only stops the automatic injection: the model can still find and read that skill on its own with `distilled_skill_search` / `distilled_skill_read`; archive or delete it to retire it completely.
 
 ## Capabilities (v3 + v4)
 
@@ -114,7 +114,7 @@ Some Operit2 builds report `currentTurnToolInvocationCount` and `currentSessionT
 - **Batch read**: `distilled_skill_read({names:"a,b,c"})` (≤5) returns a light bundle plus a `missing` list and counts reads per skill.
 - **Outcome feedback**: when the main model reads skills in a chat, the next task end records success/failure into `usage.outcomes`; `suspicious` flags skills whose failure ≥ success (≥1). Subagent review reads never count.
 - **Tunable budgets**: `SKILL_DISTILLER_MAX_CONTENT_CHARS` (1000–12000, default 6000), `SKILL_DISTILLER_MAX_FILES_TOTAL_CHARS` (500–12000, default 6000), `SKILL_DISTILLER_MAX_HISTORY` (0–5, default 2). A global 200KB history cap always applies.
-- **Space sync (cross-device)**: skill content (without `usage`) lives in `<ToolPkg.getSpaceDataDir()>/skill-library.json` and rides Operit2's space file sync; queue state and per-device `usage` stay in `<ToolPkg.getLocalDataDir()>/skill-distiller.preferences.json`. Merge: per skill, larger `updatedAt` wins (then `version`, then canonical JSON); deletes propagate via 30-day tombstones (≤100); unions over 40 keep the newest; writes force a merge first; reads refresh every 15s; usage-only changes never rewrite the space file; missing space dir or `Tools.Files` degrades to local-only.
+- **Space sync (cross-device)**: skill content (without `usage`) lives in `<ToolPkg.getSpaceDataDir()>/skill-library.json` and rides Operit2's space file sync; queue state and per-device `usage` stay in `<ToolPkg.getLocalDataDir()>/skill-distiller.preferences.json`. Merge: per skill, larger `updatedAt` wins (then `version`, then canonical JSON); deletes propagate via 30-day tombstones (≤100); unions over 40 keep the newest; writes force a merge first; reads refresh every 15s; usage-only changes never rewrite the space file; if the shared file cannot be read (or is unparseable) the plugin keeps changes local-only and waits for a successful read+merge before pushing; missing space dir or `Tools.Files` degrades to local-only.
 - **Not included**: write approval queues, automatic merging/garbage collection (that's the Curator workflow's job), import/export.
 
 ## Logs
