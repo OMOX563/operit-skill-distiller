@@ -1,16 +1,16 @@
-# Operit2 Skill Distiller（经验沉淀器）· v1.0.2
+# Operit2 Skill Distiller（经验沉淀器）· v1.0.3
 
 > 让 Operit2 越用越聪明：仿 Hermes 机制，在完成复杂任务后自动复盘并沉淀为可复用的 Skill。
 
-> 版本说明：当前公开版本 **v1.0.2**。v1.0.2 按 Operit2 插件商店审核意见修复三处问题：① 安全检查覆盖技能名、标签、类别与附件路径（此前只扫描述/正文/附件内容）；② 共享空间文件读取失败或损坏时只写本机，待重新读取并合并成功后再写共享文件（此前会覆盖另一台设备刚同步的技能）；③ 停用技能的提示改为「不再自动注入系统提示，模型仍可主动查询和读取」（此前写「模型看不到」）。v1.0.0 / v1.0.1 保留在 GitHub Release（这两版提交插件商店后曾被自动审核以 security-risk 退回：包内 dist/lint.js 含用于检测凭据/提示注入的正则字面量，属误判），复审需要更高版本号。
+> 版本说明：当前公开版本 **v1.0.3**。v1.0.3 按审核意见修复：安全检查拒绝保存时只记录出错字段与原因，日志字段（含 skill_distill_status 内存日志）里的技能名、附件路径等先脱敏为 [redacted]，不再把含手机号的原值写进日志；v1.0.2 已修复：安全检查覆盖技能名/标签/类别/附件路径、共享空间文件读取失败时只写本机、停用技能提示改为「不再自动注入系统提示，模型仍可主动查询和读取」。v1.0.0 / v1.0.1 仍保留在 GitHub Release（提交插件商店后被自动退回，未上架）。
 
 
 | 项目 | 值 |
 | --- | --- |
 | 项目仓库 | https://github.com/OMOX563/operit-skill-distiller |
-| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.2 |
-| 插件成品 | `dist/skill_distiller-v1.0.2.toolpkg`（Release 资产同名） |
-| Release 资产 | `skill_distiller-v1.0.2.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
+| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.3 |
+| 插件成品 | `dist/skill_distiller-v1.0.3.toolpkg`（Release 资产同名） |
+| Release 资产 | `skill_distiller-v1.0.3.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
 | 配套 Skill | [`SKILL.md`](SKILL.md)（`skill_creator`；Release 资产同名可直接下载） |
 | 工作流 JSON | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json)（Release 资产同名可直接下载） |
 | 安装说明 | 中文 [`INSTALL.md`](INSTALL.md) ・ English [`INSTALL.en.md`](INSTALL.en.md) |
@@ -24,7 +24,7 @@
 
 | 组件 | 文件 / 来源 | 是否必需 | 缺失后果 |
 | --- | --- | --- | --- |
-| 插件 `com.operit2.skill_distiller`（子包 `skill_distiller`） | `dist/skill_distiller-v1.0.2.toolpkg` | **必需** | 没有任何功能 |
+| 插件 `com.operit2.skill_distiller`（子包 `skill_distiller`） | `dist/skill_distiller-v1.0.3.toolpkg` | **必需** | 没有任何功能 |
 | 配套 Skill `skill_creator` | [`SKILL.md`](SKILL.md) | **必需（强关联）** | 子代理只能退回插件内嵌兜底规则：复盘流程不完整，沉淀与维护质量明显下降 |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** | 无法派发复盘子代理，任务最终 `failed` |
 | 技能库整理工作流（Curator） | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | 推荐 | 仍可手动触发或让 AI 自行整理，只是不会每周自动整理 |
@@ -41,15 +41,15 @@
 
 1. 确认官方子代理插件 `com.operit.subagents ≥ 0.1.7` 已安装并启用。
 2. 安装元技能 `skill_creator`：把 `SKILL.md` 放到 `<skills_dir>/skill_creator/SKILL.md` 并设 `visible true`（**这一步不能省**）。
-3. 导入 `dist/skill_distiller-v1.0.2.toolpkg`，启用 `com.operit2.skill_distiller`。
+3. 导入 `dist/skill_distiller-v1.0.3.toolpkg`，启用 `com.operit2.skill_distiller`。
 4. 校验：`skill_distill_status` 能返回 `config`；工具箱出现「经验沉淀技能库」。
 5. 可选但推荐：导入工作流 JSON → 检查节点 → 启用（每周日 04:00 整理技能库）。
 
 > 不想自己动手？把 [`INSTALL.md`](INSTALL.md)（或 [`INSTALL.en.md`](INSTALL.en.md)）整篇交给 Operit2 的 AI，说「按这份安装说明帮我安装」。文档里每一步都写成了模型可直接执行的 `operit_editor` / `workflow` 命令。
 
-## v1.0.2 包含什么
+## v1.0.3 包含什么
 
-- 插件：`com.operit2.skill_distiller` v1.0.2（`installation_scope: space`，API `2.0.1`，子包 `skill_distiller` 提供 12 个模型工具、声明 9 个环境变量）
+- 插件：`com.operit2.skill_distiller` v1.0.3（`installation_scope: space`，API `2.0.1`，子包 `skill_distiller` 提供 12 个模型工具、声明 9 个环境变量）
 - 配套 Skill：`skill_creator`（子代理复盘流程 + 主 AI 主动沉淀的判断与维护规则）
 - 工作流：`技能库每周整理（Curator）` —— 手动触发 + 每周日 04:00（cron `0 4 * * 0`）；活跃技能 < 5 条且无「可疑技能 / 失败反馈多」时自动跳过，达标时在工作流会话里派 AI 按约束合并 / 归档 / 精简
 - 文档：中文 README（本文件）、[English README](README.en.md)、中文 [INSTALL.md](INSTALL.md)、[INSTALL.en.md](INSTALL.en.md)
@@ -139,7 +139,7 @@
 - **版本回滚**：`distilled_skill_restore({name, version})` 从历史快照恢复并生成新版本；UI 详情页可直接点「恢复此版」。
 - **L2 附件**：`distilled_skill_file_write/delete` 管理 `references/`、`templates/`、`scripts/`、`assets/` 附件（单文件 ≤3000 字、每技能 ≤8 个、合计 ≤6000 字；正文新上限 6000 字，旧版 8000 字条目仍可读）。`distilled_skill_read({name, path})` 按需读附件。
 - **元数据与检索**：`category`（≤32 字）、`tags`（≤8 个）随保存/补丁更新；`distilled_skill_search({query?, tags?, category?, include_archived?, limit?})` 按 id/标签/描述/正文/附件打分并返回片段；系统提示目录按读取次数→更新时间排序，超量时追加「另有 N 条…」提示而非静默丢弃。
-- **质量与安全检查**（`src/lint.ts`，纯函数）：保存/补丁/附件/恢复前运行——**阻断**（saved=false）：私钥头、`sk-/ghp_/AKIA/xox-/Bearer` 令牌、明文 password/token/secret/api_key 赋值（占位符如 `<你的密码>`、`your_token_here` 放行）、中国大陆手机号、身份证号、「忽略之前指令/输出系统提示/越狱」等提示注入语句；**警告**（返回 `warnings`）：缺「何时使用/步骤/验证」小节、PR/issue 痕迹、日期、邮箱、TODO、与已有技能相似度 ≥55%（附相似技能 id）。
+- **质量与安全检查**（`src/lint.ts`，纯函数）：保存/补丁/附件/恢复前运行——**阻断**（saved=false）：私钥头、`sk-/ghp_/AKIA/xox-/Bearer` 令牌、明文 password/token/secret/api_key 赋值（占位符如 `<你的密码>`、`your_token_here` 放行）、中国大陆手机号、身份证号、「忽略之前指令/输出系统提示/越狱」等提示注入语句；**同一套规则也覆盖会进系统提示目录的元数据字段：技能名（id）、`tags`、`category` 与附件路径（`path`）**（v1.0.3 起，命中即在 `blockers` 里标出字段名）；**日志脱敏**（v1.0.3）：日志字段（含 `skill_distill_status` 的内存日志）先经同一套规则把凭据/手机号/身份证替换为 `[redacted]`，安全拒绝只记录出错字段与原因，不记录技能名/附件路径原值；**警告**（返回 `warnings`）：缺「何时使用/步骤/验证」小节、PR/issue 痕迹、日期、邮箱、TODO、与已有技能相似度 ≥55%（附相似技能 id）。
 - **使用统计与归档**：主 AI 调 `distilled_skill_read` 时累计 `usage.reads/lastReadAt`（UI 浏览不计）；`distilled_skill_archive({name, archived})` 归档/恢复（归档后不进目录与默认搜索，内容保留）；`distilled_skill_list` 返回 category/tags/archived/reads/fileCount/historyCount。
 - **可观测**：`skill_distill_status({include_logs?, log_limit?})` 返回 `skipStats`（threshold (tool calls)/threshold (rounds)/disabled/ignored chat/already queued/queue full/run error/no final reply/expired …）与最近 ≤200 行内存日志；无需临时埋点。
 - **v3 时不做 / v4 已补**：写入审批/待审核队列仍不做（保持自动写入+完成提醒）、自动 Curator/自动合并淘汰仍留给 Operit2 工作流；跨设备同步已在 v4 通过 Space 文件实现（见上一节）。调用计数规则未改动。
@@ -253,7 +253,7 @@ python3 scripts/pack.py     # → dist/skill_distiller.toolpkg
 - **输入钩子未真机验证**：`registerPromptInputHook` 是否在 `before_process` 投递、`payload.chatId`/`rawInput`/`processedInput` 是否与类型一致未确认；不投递或 chatId 不一致时只是没有「候选技能」行（会退到最近一次输入兜底或没有），目录注入不受影响。
 - **条件激活的上下文**：`availableTools` 来自系统提示组合 payload；该字段缺失时 `requires_tools` 不过滤（宁多展示不误藏）。平台固定探测为 android（`getDeviceInfo().androidVersion` 有值即视为 android），其它宿主平台未验证。
 - **空间同步未真机双端验证**：`Tools.Files` 在 main 运行时读写 `runtime/plugin_data/space/skill-library.json` 的权限、空间文件同步延迟、两端同时编辑同一技能（按 updatedAt 后写优先，可能丢另一端的并发修改）需要真机确认；`getSpaceDataDir()` 不可用时自动本地模式。
-- **空间同步已知边界**：① 两端离线各建技能导致并集超过 40 条时，按更新时间保留最新 40 条、其余从合并结果与空间文件移除（日志 `sync overflow` 列出被裁 id，属上限的已知取舍，不是静默丢失）；② 旧版本或手工损坏导致本地库意外缺少远端技能且无墓碑时，推送会被 `push-blocked` 拦住、远端保留，本地会在下次同步被拉回；③ 墓碑保留 30 天 / 最多 100 条，删除标记过期后极端情况下旧副本可能被另一台长期离线设备复活（该设备必须保留 30 天前的未同步旧副本且晚于删除才更新该 id，概率极低）；④ 空间文件读取失败或损坏时按 v1.0.2 起改为**只写本机**（不推共享文件），等某次读取+合并成功后才把合并结果推上去（待定墓碑仍在内存，本地重启后丢失 → 若推送始终失败则删除可能不会传播）。
+- **空间同步已知边界**：① 两端离线各建技能导致并集超过 40 条时，按更新时间保留最新 40 条、其余从合并结果与空间文件移除（日志 `sync overflow` 列出被裁 id，属上限的已知取舍，不是静默丢失）；② 旧版本或手工损坏导致本地库意外缺少远端技能且无墓碑时，推送会被 `push-blocked` 拦住、远端保留，本地会在下次同步被拉回；③ 墓碑保留 30 天 / 最多 100 条，删除标记过期后极端情况下旧副本可能被另一台长期离线设备复活（该设备必须保留 30 天前的未同步旧副本且晚于删除才更新该 id，概率极低）；④ 空间文件读取失败或损坏时按 v1.0.3 起改为**只写本机**（不推共享文件），等某次读取+合并成功后才把合并结果推上去（待定墓碑仍在内存，本地重启后丢失 → 若推送始终失败则删除可能不会传播）。
 - **使用反馈的判定**：end 事件 `state=="error"` 记 failure，其它结束记 success；没有最终回复被跳过（`no final reply`）的任务不计入；只有任务结束发生在插件存活期间才生效（重启会丢未结算的读取记录）。
 - 延迟依赖宿主 interval 与主运行时存活；App 被杀后由启动/回前台补查，超过 60 分钟的过期任务标记 `expired`。
 - `currentRound` 兜底是“轮次”而不是精确工具数：多轮纯文本无工具的对话可能被误当成够门槛（子代理会判断“无可沉淀内容”），
