@@ -1,39 +1,39 @@
-# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.0.3
+# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.0.4
 
 这份文档既是给人看的说明，也是**给模型执行的安装脚本**：每一步都写成了 `operit_editor` / `workflow` 可直接执行的命令。
 
 **推荐用法**：把整篇文档（或下面这个地址）交给 Operit2 的 AI，说一句「按这份安装说明帮我安装」，让它逐步执行并在每一步回报结果：
 
-- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.3/INSTALL.md ）
+- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.4/INSTALL.md ）
 - 安装说明地址（English）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.en.md
 
 ## 0. 你需要的东西（全部）
 
 | 组件 | 从哪来 | 必需 |
 | --- | --- | --- |
-| 插件 `skill_distiller-v1.0.3.toolpkg` | Release：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.3/skill_distiller-v1.0.3.toolpkg<br>或插件商店（见 0.3） | **必需** |
+| 插件 `skill_distiller-v1.0.4.toolpkg` | Release：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.4/skill_distiller-v1.0.4.toolpkg<br>或插件商店（见 0.3） | **必需** |
 | 配套 Skill `SKILL.md`（`skill_creator`） | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md | **必需（与插件强关联）** |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** |
 | 工作流 `workflows/skill-library-weekly-curator.json` | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json | 推荐（每周自动整理技能库） |
 
 - 项目主页：https://github.com/OMOX563/operit-skill-distiller
 - 全部 Release：https://github.com/OMOX563/operit-skill-distiller/releases
-- Release 资产里直接有：`skill_distiller-v1.0.3.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
+- Release 资产里直接有：`skill_distiller-v1.0.4.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
 - 纯英文仓库（English-only docs）：https://github.com/OMOX563/operit-skill-distiller-en
 
 ### 0.1 下载文件
 
-人类：浏览器打开 Release 页面，下载 `skill_distiller-v1.0.3.toolpkg` 和 `SKILL.md` 到手机（如 `/sdcard/Download/`）。
+人类：浏览器打开 Release 页面，下载 `skill_distiller-v1.0.4.toolpkg` 和 `SKILL.md` 到手机（如 `/sdcard/Download/`）。
 
 模型：可以用终端直接下载：
 
 ```bash
-curl -L -o /sdcard/Download/skill_distiller-v1.0.3.toolpkg \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.3/skill_distiller-v1.0.3.toolpkg
+curl -L -o /sdcard/Download/skill_distiller-v1.0.4.toolpkg \
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.4/skill_distiller-v1.0.4.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.3/SKILL.md
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.4/SKILL.md
 curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.3/skill-library-weekly-curator.json
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.4/skill-library-weekly-curator.json
 ```
 
 > 手机上的 GitHub 直连不稳定时，可在任意能访问 GitHub 的机器上下载后再传到手机；也可以用插件商店（0.3）只装插件，但 **Skill 仍必须按第 1 步手动安装**。
@@ -163,7 +163,7 @@ args: ["package","show","com.operit2.skill_distiller"]   # 看子包 skill_disti
 - 子代理没写技能：看子代理会话（点击子代理面板里的任务行）确认 `operit_editor` 可用；或在子代理会话里回复补充要求。
 - 被门槛/校验跳过但没派子代理的任务：`skill_distill_status` 的 `recent` 里 `status: "skipped"`（`error: no final assistant reply`）表示任务没有最终回复（被中断/出错），属正常跳过；`skipStats` 可看各原因的累计次数（`threshold (tool calls)`、`threshold (rounds)`、`run error`、`no final reply`、`ignored chat`、`already queued`、`queue full`、`expired …`）。
 - 不用翻宿主日志也能排障：`skill_distill_status({include_logs: true, log_limit: 50})` 会返回最近的内存日志行（最近 200 行环形缓冲）；要更细的原始事件再开 `SKILL_DISTILLER_DEBUG=true`。
-- 安全拒绝：保存返回 `saved:false` 且 `error` 以「内容未通过安全检查」开头（`blockers` 列原因）——把凭据换成 `<占位符>`、删掉提示注入式语句后重试；需要改**技能名时把手机号/凭据去掉**、改 tags/category、改附件路径同理（这几处也过同一套检查）；日志里不会记录被拒的原值（字段值脱敏为 `[redacted]`，拒绝日志只写 `fields=…` 与 `reason=…`）；质量警告不阻止保存，可按 `warnings` 用 `distilled_skill_patch` 补一个小节或合并进相似技能。
+- 安全拒绝：保存返回 `saved:false` 且 `error` 以「内容未通过安全检查」开头（`blockers` 列原因）——把凭据换成 `<占位符>`、删掉提示注入式语句后重试；需要改**技能名时把手机号/凭据去掉**、改 tags/category、改附件路径同理（这几处也过同一套检查）；日志里不会记录被拒的原值（字段值脱敏为 `[redacted]`，拒绝日志只写 `fields=…` 与 `reason=…`）；格式校验失败（如技能名不合法）的拒绝日志只写 `field` 与 `reason`；`skill_distill_status` 返回的任务标题、错误与回复摘要已脱敏（v1.0.4）；质量警告不阻止保存，可按 `warnings` 用 `distilled_skill_patch` 补一个小节或合并进相似技能。
 - 无法「移到空间」/ client.log 出现 `only supports device installation scope`：装的是旧 `device` 范围的包，用新包（`installation_scope: "space"`）覆盖导入；数据文件不需要手工搬动，本地 prefs 仍在 device 目录、空间库仍在 space 目录。
 - 跨设备同步没生效：先确认两台设备在同一个空间且已开启文件同步；日志过滤 `[skill_distiller]` 看 `sync  pushed/pulled` 是否出现，`space-read-failed`/`space-write-failed` 表示宿主文件接口或权限问题（此时只写本机，`push-skipped-local-only` 表示已读失败、暂不推共享文件，等下次读取+合并成功后才推送）；`space-corrupt` 表示空间文件无法解析，同样暂停推送并保留本机内容，需要时删除该共享文件后再同步。`skill_distill_status` 的 `config` 里能看当前各预算值。
 - 目录（系统提示）里看不到某个技能：检查它是否已停用（停用只是不再自动注入系统提示，模型仍可主动搜索/读取）、已归档、`platforms`（如仅 windows 的技能在 android 不显示）、`requires_tools`（所需工具当前请求里不可用时不显示）；用 `distilled_skill_search({query, include_unavailable: "true"})` 或 `distilled_skill_list` 可绕开过滤确认它还在。
