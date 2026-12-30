@@ -110,7 +110,7 @@ Reuse（智能复用）
 本仓库已纳入模块化源码（`src/`，其中 `service` 按职责平铺拆分为 `service-runtime`/`service-traces`/`service-sync`/`service-store`/`service-library`/`service-scheduler`/`service.js`，全包仅使用 `./` 同级相对引用以兼容 Operit2 VFS 加载器）、自动化安全与 Hermes 闭环测试（`tests/`）及强制门禁打包脚本（`scripts/pack.py`）：
 
 ```bash
-node tests/run.mjs       # 运行 25 组安全对抗、Hermes 学习闭环与空间同步安全测试
+node tests/run.mjs       # 运行 26 组安全对抗、Hermes 学习闭环与空间同步安全测试
 node scripts/check.mjs   # 校验 manifest、METADATA（14 工具 / 9 环境变量）与钩子/UI 注册
 python scripts/pack.py   # 自动执行上述全部门禁检查，全部通过后生成 dist/skill_distiller-v1.1.0.toolpkg
 ```

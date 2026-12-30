@@ -897,9 +897,16 @@ export const hermesTests = [
         assert.equal(st.spaceSync?.paused, true);
         assert.equal(st.spaceSync?.total, 45);
 
-        // Local edits while paused must NOT overwrite Space
+        // Local edits while paused must NOT overwrite Space; creating a brand-new skill while paused is blocked
         await service.librarySetEnabled("local_01", false);
         assert.equal(spaceWrites, 0, "Local edit while overflow-paused must NOT overwrite Space");
+        const blockedNew = await service.librarySave({
+            name: "brand_new_while_paused",
+            description: "超限时新建应被阻止",
+            content: "## 何时使用\n测试\n## 步骤\n1. 测试\n## 验证\n通过",
+        });
+        assert.equal(blockedNew.saved, false);
+        assert.ok(String(blockedNew.error).includes("40"));
 
         // User deletes 5 local skills -> union drops from 45 to 40 -> 5th delete auto-resumes sync cleanly!
         for (let i = 1; i <= 4; i++) {
@@ -915,5 +922,14 @@ export const hermesTests = [
         assert.ok(listAfterResume.some(s => s.id === "remote_01"));
         const stAfter = await service.status();
         assert.equal(stAfter.spaceSync, undefined);
+
+        // Remote Space file itself already having 42 skills (>40) must ALSO pause without truncating or overwriting
+        const hugeRemote = Array.from({ length: 42 }, (_, i) => makeSkill(`rem42_${String(i + 1).padStart(2, "0")}`, 6000 + i));
+        spaceFile = JSON.stringify({ version: 1, updatedAt: 9999, deviceId: "dev-huge", deleted: [], skills: hugeRemote });
+        const writesBeforeHuge = spaceWrites;
+        service.resetForTests();
+        const hugeRes = await service.syncLibraryFromSpace();
+        assert.equal(hugeRes.paused, true);
+        assert.equal(spaceWrites, writesBeforeHuge, "Remote >40 Space file must NEVER be truncated/overwritten");
     }],
 ];

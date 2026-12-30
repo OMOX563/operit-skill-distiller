@@ -448,6 +448,12 @@ function librarySave(input) {
             (0, logger_js_1.logInfo)("library", "saved", { ...saveFields, action: "updated", mode: "save", version: existing.version });
             return { saved: true, id: existing.id, action: "updated", mode: "save", version: existing.version, description: existing.description, chars: content.length, ...meta };
         }
+        if (runtime_js_1.ctx.spaceOverflowPaused) {
+            const info = runtime_js_1.ctx.spaceOverflowInfo;
+            const hint = info?.message || `多设备技能总数已超过上限 ${model_js_1.LIBRARY_MAX_SKILLS} 条，请先删除或合并已有技能以恢复同步后再新建`;
+            (0, logger_js_1.logWarn)("library", "rejected", { field: "overflow", id: nameRaw, reason: "space overflow paused" });
+            return { saved: false, error: `暂不可新建技能：${hint}` };
+        }
         if (current.skills.length >= model_js_1.LIBRARY_MAX_SKILLS) {
             (0, logger_js_1.logWarn)("library", "full", { id: nameRaw, count: current.skills.length, max: model_js_1.LIBRARY_MAX_SKILLS });
             return { saved: false, error: `技能库已满（${model_js_1.LIBRARY_MAX_SKILLS} 个），请先在「经验沉淀技能库」里删除、合并或归档不用的技能` };

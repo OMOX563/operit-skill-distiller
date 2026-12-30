@@ -468,4 +468,40 @@ export const securityTests = [
         });
         assert.equal(badBacktickSkill.saved, false);
     }],
+
+    ["SEC-13: Sibling gaps — double-backticks, Markdown bold/italic creds, curl --cookie/-b, Basic raw user:pass, X-Signature & legacy HTML/spaced [redacted]", () => {
+        const cases = [
+            ["password=``dbl_bt_secret_1``", ["dbl_bt_secret_1"], true],
+            ["**password**: md_bold_pw_2", ["md_bold_pw_2"], true],
+            ["**密码**：`md_cn_bt_pw_3`", ["md_cn_bt_pw_3"], true],
+            ["**Cookie**: sid=md_cookie_secret_4; a=1", ["md_cookie_secret_4"], true],
+            ["**Authorization**: Bearer md_auth_tok_5", ["md_auth_tok_5"], true],
+            ["**X-Signature**: deadbeef12345678", ["deadbeef12345678"], true],
+            ["password: **md_bold_val_6** and **keep_me**", ["md_bold_val_6"], true],
+            ["__token__=__md_under_val_7__", ["md_under_val_7"], true],
+            ['curl --cookie "auth_val=cli_cookie_123" https://api.example.com', ["cli_cookie_123"], true],
+            ['curl -b "sid=cli_b_secret_456" https://api.example.com', ["cli_b_secret_456"], true],
+            ['curl -u `admin:bt_cli_pass_789` https://api.example.com', ["bt_cli_pass_789"], true],
+            ['Basic "admin:basic_raw_pass"', ["basic_raw_pass"], true],
+            ["Basic ABC123DEF456", ["ABC123DEF456"], true],
+            ['Bearer [redacted] "legacy_spaced_tok"', ["legacy_spaced_tok"], false],
+            ["token=[redacted]&quot;legacy_html_1&quot;", ["legacy_html_1"], false],
+            ["token=[redacted]&#39;legacy_html_2&#39;", ["legacy_html_2"], false],
+        ];
+        for (const [input, secrets, mustBlockSave] of cases) {
+            const out = lint.redactSecrets(input);
+            assertNoLeaks(out, secrets, input);
+            if (mustBlockSave) {
+                assert.ok(lint.scanSecrets(input).length > 0, `scanSecrets must block: ${input}`);
+            }
+        }
+        assert.ok(lint.redactSecrets("password: **md_bold_val_6** and **keep_me**").includes("**keep_me**"));
+        // Safe non-secret commands & placeholders must NOT false-positive
+        assert.equal(lint.redactSecrets("git checkout -b feature/login"), "git checkout -b feature/login");
+        assert.deepEqual(lint.scanSecrets("git checkout -b feature/login"), []);
+        assert.deepEqual(lint.scanSecrets("curl --cookie cookies.txt https://api.example.com"), []);
+        assert.deepEqual(lint.scanSecrets("curl --cookie \"<你的 cookie>\" https://api.example.com"), []);
+        assert.deepEqual(lint.scanSecrets("**password**: **<你的密码>**"), []);
+        assert.deepEqual(lint.scanSecrets("Basic HTTP2 authentication guide"), []);
+    }],
 ];

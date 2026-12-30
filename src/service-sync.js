@@ -206,10 +206,38 @@ async function runSpaceSync() {
             if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
                 const rawSkills = parsed.skills;
                 if (Array.isArray(rawSkills)) {
-                    rawRemoteIds = rawSkills
+                    rawRemoteIds = Array.from(new Set(rawSkills
                         .map(item => (item !== null && typeof item === "object" ? item.id : undefined))
-                        .filter(id => typeof id === "string" && (0, model_js_1.isValidSkillId)(id));
+                        .filter(id => typeof id === "string" && (0, model_js_1.isValidSkillId)(id))));
                 }
+            }
+            if (Array.isArray(rawRemoteIds) && rawRemoteIds.length > model_js_1.LIBRARY_MAX_SKILLS) {
+                const unionIds = new Set([...runtime_js_1.ctx.library.skills.map(s => s.id), ...rawRemoteIds]);
+                const total = unionIds.size;
+                const excess = total - model_js_1.LIBRARY_MAX_SKILLS;
+                const message = `共享空间已有 ${rawRemoteIds.length} 条技能（合并后共 ${total} 条），超过上限 ${model_js_1.LIBRARY_MAX_SKILLS} 条（超出 ${excess} 条）。已保留本机原有技能并暂停覆盖共享空间，请先整理至 ${model_js_1.LIBRARY_MAX_SKILLS} 条以内后再同步。`;
+                runtime_js_1.ctx.spaceReadFailed = false;
+                runtime_js_1.ctx.lastKnownSpaceSkillIds = new Set(rawRemoteIds);
+                runtime_js_1.ctx.spaceOverflowPaused = true;
+                runtime_js_1.ctx.spaceOverflowInfo = {
+                    total,
+                    limit: model_js_1.LIBRARY_MAX_SKILLS,
+                    excess,
+                    localCount: runtime_js_1.ctx.library.skills.length,
+                    remoteCount: rawRemoteIds.length,
+                    message,
+                };
+                (0, logger_js_1.logWarn)("sync", "overflow-paused", {
+                    total,
+                    limit: model_js_1.LIBRARY_MAX_SKILLS,
+                    excess,
+                    local: runtime_js_1.ctx.library.skills.length,
+                    remote: rawRemoteIds.length,
+                });
+                await persistStateTombstones(now);
+                await notifySpaceOverflow(runtime_js_1.ctx.spaceOverflowInfo);
+                runtime_js_1.ctx.lastSpaceSyncAt = now;
+                return;
             }
             remote = (0, model_js_1.normalizeSpaceDocument)(parsed);
             if (!remote) {
