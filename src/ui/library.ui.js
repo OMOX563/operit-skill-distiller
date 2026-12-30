@@ -32,6 +32,7 @@ function Screen(ctx) {
     const [detail, setDetail] = ctx.useState("sd.library.detail", null);
     const [confirmDeleteId, setConfirmDeleteId] = ctx.useState("sd.library.confirmDelete", "");
     const [busyId, setBusyId] = ctx.useState("sd.library.busy", "");
+    const [syncWarning, setSyncWarning] = ctx.useState("sd.library.syncWarning", "");
     async function reload(force = false, refreshDetail = true) {
         if (loading || (loaded && !force))
             return;
@@ -39,6 +40,13 @@ function Screen(ctx) {
         try {
             const list = await callMain({ action: "library_list" });
             setSkills(Array.isArray(list) ? list : []);
+            try {
+                const syncState = await callMain({ action: "sync_status" });
+                setSyncWarning(syncState && syncState.paused && typeof syncState.message === "string" ? syncState.message : "");
+            }
+            catch {
+                setSyncWarning("");
+            }
             if (refreshDetail && detail) {
                 const fresh = await callMain({ action: "library_get", id: detail.id });
                 setDetail(fresh && typeof fresh === "object" && fresh.id ? fresh : null);
@@ -271,6 +279,14 @@ function Screen(ctx) {
             ]),
             UI.IconButton({ onClick: () => { void reload(true); }, icon: "refresh" }),
         ]));
+        if (syncWarning) {
+            items.push(UI.Card({ key: "sd-sync-warning", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
+                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
+                    UI.Text({ text: "多设备同步已暂停（超出 40 条上限）", style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
+                    UI.Text({ text: syncWarning, style: "bodySmall", color: colors.onErrorContainer }),
+                ]),
+            ]));
+        }
         if (loading && !loaded) {
             items.push(UI.Card({ key: "sd-loading", containerColor: colors.surfaceVariant, elevation: 0, fillMaxWidth: true }, [
                 UI.Column({ padding: 24, fillMaxWidth: true, horizontalAlignment: "center", spacing: 8 }, [

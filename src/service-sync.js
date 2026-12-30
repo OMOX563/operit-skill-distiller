@@ -7,6 +7,7 @@
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.spaceFilePath = spaceFilePath;
+exports.getSpaceSyncStatus = getSpaceSyncStatus;
 exports.pushSpaceIfChanged = pushSpaceIfChanged;
 exports.runSpaceSync = runSpaceSync;
 exports.refreshSpaceIfStale = refreshSpaceIfStale;
@@ -45,6 +46,40 @@ async function persistStateTombstones(now) {
     });
     runtime_js_1.ctx.lastSavedJson = json;
 }
+/** Current Space sync state for UI banners and skill_distill_status. */
+function getSpaceSyncStatus() {
+    if (runtime_js_1.ctx.spaceOverflowPaused && runtime_js_1.ctx.spaceOverflowInfo) {
+        return {
+            paused: true,
+            reason: "overflow",
+            ...runtime_js_1.ctx.spaceOverflowInfo,
+        };
+    }
+    return { paused: false };
+}
+async function notifySpaceOverflow(info) {
+    if (runtime_js_1.ctx.spaceOverflowNotified)
+        return;
+    runtime_js_1.ctx.spaceOverflowNotified = true;
+    const title = "技能库多设备同步已暂停";
+    const msg = info.message;
+    try {
+        if (typeof Tools.System?.sendNotification === "function") {
+            await Tools.System.sendNotification(msg, title);
+            return;
+        }
+    }
+    catch {
+        /* fallback to toast below */
+    }
+    try {
+        if (typeof Tools.System?.toast === "function")
+            await Tools.System.toast(`${title}：${msg}`);
+    }
+    catch {
+        /* notification is best-effort */
+    }
+}
 /** Shared Space file holding the synced skill library (no usage stats). */
 function spaceFilePath() {
     try {
@@ -73,6 +108,11 @@ async function pushSpaceIfChanged(options = {}) {
         await persistStateTombstones(now);
         return;
     }
+    if (runtime_js_1.ctx.spaceOverflowPaused) {
+        (0, logger_js_1.logDebug)("sync", "push-skipped-local-only", { reason: "overflow-paused" });
+        await persistStateTombstones(now);
+        return;
+    }
     if (options.auto === true) {
         if (now < runtime_js_1.ctx.spaceAutoPushPausedUntil) {
             (0, logger_js_1.logDebug)("sync", "push-throttled", { reason: "auto-push-cooldown" });
@@ -94,7 +134,7 @@ async function pushSpaceIfChanged(options = {}) {
     if (signature === runtime_js_1.ctx.lastSpacePushedSig)
         return;
     const docIds = new Set(doc.skills.map(skill => skill.id));
-    if (runtime_js_1.ctx.lastKnownSpaceSkillIds && runtime_js_1.ctx.spaceOverflowDropped.length === 0) {
+    if (runtime_js_1.ctx.lastKnownSpaceSkillIds) {
         const unexpected = (0, model_js_1.findUnexpectedDeletes)(runtime_js_1.ctx.lastKnownSpaceSkillIds, docIds, runtime_js_1.ctx.spaceTombstones);
         if (unexpected.length > 0) {
             (0, logger_js_1.logWarn)("sync", "push-blocked", {
@@ -206,16 +246,36 @@ async function runSpaceSync() {
     runtime_js_1.ctx.spaceReadFailed = false;
     const merged = (0, model_js_1.mergeSpaceLibrary)(runtime_js_1.ctx.library, remote, runtime_js_1.ctx.state.deviceId || "device", now, runtime_js_1.ctx.spaceTombstones);
     runtime_js_1.ctx.spaceTombstones = merged.tombstones;
-    runtime_js_1.ctx.lastSpacePushedSig = remote && !remoteScrubbed ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
     runtime_js_1.ctx.lastKnownSpaceSkillIds = remote ? new Set(rawRemoteIds ?? remote.skills.map(skill => skill.id)) : null;
-    runtime_js_1.ctx.spaceOverflowDropped = merged.dropped;
-    if (merged.dropped.length > 0) {
-        (0, logger_js_1.logWarn)("sync", "overflow", {
-            kept: model_js_1.LIBRARY_MAX_SKILLS,
-            dropped: merged.dropped.length,
-            ids: merged.dropped.slice(0, 8).join(","),
+    runtime_js_1.ctx.spaceOverflowDropped = [];
+    if (merged.overflow) {
+        const excess = merged.overflowTotal - merged.overflowLimit;
+        const message = `多设备合并后共 ${merged.overflowTotal} 条技能，超过上限 ${merged.overflowLimit} 条（超出 ${excess} 条）。已保留本机原有技能并暂停覆盖共享空间，请在「经验沉淀技能库」删除或合并至少 ${excess} 条后再同步。`;
+        runtime_js_1.ctx.spaceOverflowPaused = true;
+        runtime_js_1.ctx.spaceOverflowInfo = {
+            total: merged.overflowTotal,
+            limit: merged.overflowLimit,
+            excess,
+            localCount: runtime_js_1.ctx.library.skills.length,
+            remoteCount: remote ? remote.skills.length : 0,
+            message,
+        };
+        (0, logger_js_1.logWarn)("sync", "overflow-paused", {
+            total: merged.overflowTotal,
+            limit: merged.overflowLimit,
+            excess,
+            local: runtime_js_1.ctx.library.skills.length,
+            remote: remote ? remote.skills.length : 0,
         });
+        await persistStateTombstones(now);
+        await notifySpaceOverflow(runtime_js_1.ctx.spaceOverflowInfo);
+        runtime_js_1.ctx.lastSpaceSyncAt = now;
+        return;
     }
+    runtime_js_1.ctx.spaceOverflowPaused = false;
+    runtime_js_1.ctx.spaceOverflowInfo = null;
+    runtime_js_1.ctx.spaceOverflowNotified = false;
+    runtime_js_1.ctx.lastSpacePushedSig = remote && !remoteScrubbed ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
     if (merged.localChanged) {
         runtime_js_1.ctx.library = merged.library;
         const json = JSON.stringify(runtime_js_1.ctx.library);

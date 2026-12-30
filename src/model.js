@@ -1355,18 +1355,31 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
             merged.sourceTitle = chosen.sourceTitle;
         next.push(merged);
     }
-    // Library cap: keep the newest entries if the union exceeds the limit.
-    next.sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id));
-    const dropped = next.slice(exports.LIBRARY_MAX_SKILLS).map(skill => skill.id);
-    const capped = next.slice(0, exports.LIBRARY_MAX_SKILLS).sort((left, right) => left.id.localeCompare(right.id));
-    const mergedLibrary = { version: exports.LIBRARY_VERSION, skills: capped };
-    pruneHistoryBudget(mergedLibrary);
     // Prune expired tombstones so in-memory/local sets never re-inject aged entries.
     const cutoff = now - exports.SPACE_TOMBSTONE_TTL_MS;
     for (const [id, at] of Array.from(tombstones.entries())) {
         if (!Number.isFinite(at) || at < cutoff)
             tombstones.delete(id);
     }
+    // Over-limit safety: NEVER silently drop older skills when multi-device union exceeds 40.
+    // Keep the local library untouched and pause overwriting Space until the user cleans up.
+    if (next.length > exports.LIBRARY_MAX_SKILLS) {
+        return {
+            library: local,
+            tombstones,
+            localChanged: false,
+            spaceOutdated: false,
+            pulled: [],
+            removed: [],
+            dropped: [],
+            overflow: true,
+            overflowTotal: next.length,
+            overflowLimit: exports.LIBRARY_MAX_SKILLS,
+        };
+    }
+    const capped = next.slice().sort((left, right) => left.id.localeCompare(right.id));
+    const mergedLibrary = { version: exports.LIBRARY_VERSION, skills: capped };
+    pruneHistoryBudget(mergedLibrary);
     const nextDoc = buildSpaceDocument(mergedLibrary, tombstones, deviceId, now);
     const emptyRemote = !remote && capped.length === 0 && nextDoc.deleted.length === 0;
     // Ignore expired remote tombstones when checking spaceOutdated so clock skew near the
@@ -1379,7 +1392,10 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
         spaceOutdated,
         pulled,
         removed,
-        dropped,
+        dropped: [],
+        overflow: false,
+        overflowTotal: capped.length,
+        overflowLimit: exports.LIBRARY_MAX_SKILLS,
     };
 }
 /** Tombstones of skills missing from the local library but present in the remote document. */

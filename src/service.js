@@ -38,6 +38,7 @@ const logger_js_1 = require("./logger.js");
 const runtime_js_1 = require("./service-runtime.js");
 const traces_js_1 = require("./service-traces.js");
 const store_js_1 = require("./service-store.js");
+const sync_js_1 = require("./service-sync.js");
 const library_js_1 = require("./service-library.js");
 const scheduler_js_1 = require("./service-scheduler.js");
 const MAX_LOG_LIMIT = 200;
@@ -160,6 +161,9 @@ function status(options = {}) {
         for (const key of Array.from(runtime_js_1.ctx.skipStats.keys()).sort())
             skipObject[key] = runtime_js_1.ctx.skipStats.get(key) ?? 0;
         const snapshot = { config, active, recent, skipStats: skipObject, now: Date.now() };
+        const syncState = (0, sync_js_1.getSpaceSyncStatus)();
+        if (syncState.paused)
+            snapshot.spaceSync = syncState;
         if (options.includeLogs === true) {
             const limit = Math.min(MAX_LOG_LIMIT, Math.max(1, Math.trunc(typeof options.logLimit === "number" && Number.isFinite(options.logLimit) ? options.logLimit : 50)));
             snapshot.logs = (0, logger_js_1.getRecentLogs)(limit);
@@ -205,6 +209,8 @@ function handleToolRequest(payload) {
         case "library_sync":
         case "sync_now":
             return (0, store_js_1.syncLibraryFromSpace)();
+        case "sync_status":
+            return Promise.resolve((0, sync_js_1.getSpaceSyncStatus)());
         case "distilled_list":
             return (0, library_js_1.libraryList)();
         case "distilled_get":

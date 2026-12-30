@@ -269,6 +269,10 @@ function syncLibraryFromSpace() {
         // and ignore rapid foreground bursts (< 3s) to keep Space I/O quiet.
         if (wasOpen && Date.now() - runtime_js_1.ctx.lastSpaceSyncAt >= FOREGROUND_SYNC_MIN_GAP_MS)
             await (0, sync_js_1.runSpaceSync)();
+        const syncState = (0, sync_js_1.getSpaceSyncStatus)();
+        if (syncState.paused) {
+            return { ok: false, paused: true, warning: syncState.message, sync: syncState, skills: requireLibrary().skills.length };
+        }
         return { ok: true, skills: requireLibrary().skills.length };
     });
 }

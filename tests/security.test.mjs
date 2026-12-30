@@ -344,4 +344,128 @@ export const securityTests = [
             assert.ok(out.length <= maxLen + 5, `Expected full collapse (<= ${maxLen + 5}), got len ${out.length}: ${out.slice(0, 60)}`);
         }
     }],
+
+    ["SEC-12: Backtick inline-code credentials, legacy [redacted]+quoted cleanup, and Basic credential blocking on skill & attachment save", async () => {
+        // 1. Legacy [redacted] immediately followed by quoted values (zero-space, non-header, escaped, backtick, truncated)
+        const legacyCases = [
+            ['Authorization: \'[redacted]\'"zero_space_secret"', ["zero_space_secret"]],
+            ['Bearer [redacted]"legacy_bearer_secret"', ["legacy_bearer_secret"]],
+            ["password=[redacted]'legacy_pw_secret'", ["legacy_pw_secret"]],
+            ["session=[redacted]`legacy_bt_sess`", ["legacy_bt_sess"]],
+            ['token=[redacted]\\"legacy_esc_tok\\"', ["legacy_esc_tok"]],
+            ['[redacted]"legacy_truncated_tail', ["legacy_truncated_tail"]],
+            ['{"Authorization": "[redacted]\\"json_inner_leak\\"", "ok": true}', ["json_inner_leak"]],
+        ];
+        for (const [input, secrets] of legacyCases) {
+            const out = lint.redactSecrets(input);
+            assertNoLeaks(out, secrets, input);
+        }
+        // Valid JSON with "[redacted]" MUST stay untouched
+        assert.equal(
+            lint.redactSecrets('{"Authorization": "[redacted]", "ok": true}'),
+            '{"Authorization": "[redacted]", "ok": true}'
+        );
+
+        // 2. Backtick inline-code credentials: redaction + scanSecrets blocking + placeholder allowance
+        const backtickCases = [
+            ["回复：密码是`cn_bt_secret_1`", ["cn_bt_secret_1"]],
+            ["password=`bt_pw_secret_2` ok=1", ["bt_pw_secret_2"]],
+            ["session=`bt_sess_secret_3`", ["bt_sess_secret_3"]],
+            ["`password`: `bt_key_val_4`", ["bt_key_val_4"]],
+            ["`session_id=bt_inline_5`", ["bt_inline_5"]],
+            ["`password: bt inline with spaces 6`", ["bt inline with spaces 6"]],
+            ["Bearer `bt_bearer_tok_7`", ["bt_bearer_tok_7"]],
+            ["Basic `dXNlcjpwYXNzMTIz`", ["dXNlcjpwYXNzMTIz"]],
+            ["password=`bt_unclosed_tail_8", ["bt_unclosed_tail_8"]],
+        ];
+        for (const [input, secrets] of backtickCases) {
+            const out = lint.redactSecrets(input);
+            assertNoLeaks(out, secrets, input);
+            if (!input.includes("unclosed")) {
+                assert.ok(lint.scanSecrets(input).length > 0, `scanSecrets must block backtick credential: ${input}`);
+            }
+        }
+        assert.ok(lint.redactSecrets("password=`bt_pw_secret_2` ok=1").includes("ok=1"));
+        assert.deepEqual(lint.scanSecrets("`password=<你的密码>`"), []);
+        assert.deepEqual(lint.scanSecrets("Authorization: Bearer `<你的 token>`"), []);
+
+        // 3. Standalone Basic credential blocked on BOTH skill save and attachment save
+        assert.ok(lint.scanSecrets("Basic YTpiMTIz").length > 0);
+        const persisted = new Map();
+        persisted.set("state", {
+            version: 1,
+            deviceId: "dev-sec12",
+            ignoreChatIds: [],
+            jobs: [{
+                id: "c:1:s12",
+                chatId: "c",
+                title: "复盘 password=`old_bt_title_secret`",
+                toolCount: 5,
+                createdAt: 1,
+                dueAt: 2,
+                status: "done",
+                attempts: 0,
+                updatedAt: 3,
+                result: '回复：`session_id=old_bt_sess_999` 与 Bearer [redacted]"old_legacy_tail_888"',
+            }],
+        });
+        persisted.set("library", {
+            version: 3,
+            skills: [{
+                id: "attach_target",
+                description: "测试附件安全拦截",
+                content: "## 何时使用\n测试\n## 步骤\n1. 测试\n## 验证\n通过",
+                enabled: true,
+                createdAt: 1,
+                updatedAt: 1,
+                version: 1,
+            }],
+        });
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec12" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+
+        // open() must scrub & re-save backtick + legacy [redacted]"..." records
+        const snap = await service.status();
+        const snapStr = JSON.stringify(snap);
+        const diskStr = JSON.stringify(persisted.get("state"));
+        for (const s of ["old_bt_title_secret", "old_bt_sess_999", "old_legacy_tail_888"]) {
+            assert.ok(!snapStr.includes(s), `STATUS LEAK: ${s}`);
+            assert.ok(!diskStr.includes(s), `DISK LEAK: ${s}`);
+        }
+
+        // Saving a skill or attachment containing standalone Basic credential or backtick password MUST fail
+        const badSkill = await service.librarySave({
+            name: "basic_skill",
+            description: "测试 Basic",
+            content: "## 何时使用\n测试\n## 步骤\n1. 使用 Basic dXNlcjpwYXNzMTIz 登录\n## 验证\n通过",
+        });
+        assert.equal(badSkill.saved, false);
+
+        const badAttach = await service.libraryFileWrite({
+            name: "attach_target",
+            path: "scripts/login.sh",
+            content: "curl -H 'Auth: Basic YTpiMTIz' https://example.com",
+        });
+        assert.equal(badAttach.saved, false);
+
+        const badBacktickSkill = await service.librarySave({
+            name: "bt_skill",
+            description: "测试反引号凭据",
+            content: "## 何时使用\n测试\n## 步骤\n1. 设置 `session_id=real_sess_abc`\n## 验证\n通过",
+        });
+        assert.equal(badBacktickSkill.saved, false);
+    }],
 ];

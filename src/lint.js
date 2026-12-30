@@ -68,20 +68,23 @@ const SQ_VALUE_BODY = `(?:[^'\\\\\\r\\n]|\\\\.)*`;
 /** Strictly disjoint linear-time O(n) escaped JSON string bodies (stops at single `\"`, not `\\\"`). */
 const ESCAPED_DQ_BODY = `(?:[^"\\\\\\r\\n]+|\\\\+(?![\\\\"\\r\\n])|(?:\\\\\\\\)+\\\\")*`;
 const ESCAPED_SQ_BODY = `(?:[^'\\\\\\r\\n]+|\\\\+(?![\\\\'\\r\\n])|(?:\\\\\\\\)+\\\\')*`;
-const KEY_OPEN_QUOTE = `(?:\\\\?["'])?`;
-const KEY_CLOSE_QUOTE = `(?:\\\\?["'])?`;
+const KEY_OPEN_QUOTE = `(?:\\\\?["'\`])?`;
+const KEY_CLOSE_QUOTE = `(?:\\\\?["'\`])?`;
+const BT_VALUE_BODY = `[^\`\\r\\n]*`;
 /**
- * Scan pattern: a credential keyword (English or Chinese, optionally quoted or
- * JSON-escaped quoted) followed by `:`/`=`/`：`/`是`/`为` and a quoted value
- * (double, single, escaped JSON, or Chinese/fullwidth quotes) or an unquoted
- * token.
+ * Scan pattern: a credential keyword (English or Chinese, optionally quoted,
+ * backtick-quoted, or JSON-escaped quoted) followed by `:`/`=`/`：`/`是`/`为`
+ * and a quoted value (double, single, backtick, escaped JSON, or Chinese quotes),
+ * an inline-code assignment (`` `password=my secret` ``), or an unquoted token.
  */
-const SECRET_ASSIGNMENT = new RegExp(`${KEY_OPEN_QUOTE}(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})${KEY_CLOSE_QUOTE}${ASSIGN_SEP}(?:\\\\"(${ESCAPED_DQ_BODY})\\\\"|\\\\'(${ESCAPED_SQ_BODY})\\\\'|"(${QUOTED_VALUE_BODY})"|'(${SQ_VALUE_BODY})'|“([^”\\r\\n]*)”|‘([^’\\r\\n]*)’|「([^」\\r\\n]*)」|(${SECRET_VALUE}+))`, "gi");
+const SECRET_ASSIGNMENT = new RegExp(`\`(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})${ASSIGN_SEP}([^\`\\r\\n]+)\`|${KEY_OPEN_QUOTE}(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})${KEY_CLOSE_QUOTE}${ASSIGN_SEP}(?:\\\\"(${ESCAPED_DQ_BODY})\\\\"|\\\\'(${ESCAPED_SQ_BODY})\\\\'|"(${QUOTED_VALUE_BODY})"|'(${SQ_VALUE_BODY})'|\`(${BT_VALUE_BODY})\`|“([^”\\r\\n]*)”|‘([^’\\r\\n]*)’|「([^」\\r\\n]*)」|(${SECRET_VALUE}+))`, "gi");
 /** Redaction variants: quoted values are matched whole up to their matching closing quote. */
+const SECRET_INLINE_CODE_REDACT = new RegExp(`(\`)(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${ASSIGN_SEP})([^\`\\r\\n]+)(\`)`, "gi");
 const SECRET_ESC_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\")(${ESCAPED_DQ_BODY})(\\\\")`, "gi");
 const SECRET_ESC_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\')(${ESCAPED_SQ_BODY})(\\\\')`, "gi");
 const SECRET_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(")(${QUOTED_VALUE_BODY})(")`, "gi");
 const SECRET_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(')(${SQ_VALUE_BODY})(')`, "gi");
+const SECRET_BT_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\`)(${BT_VALUE_BODY})(\`)`, "gi");
 const SECRET_CN_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(“)([^”\\r\\n]*)(”)`, "gi");
 const SECRET_CN_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(‘)([^’\\r\\n]*)(’)`, "gi");
 const SECRET_CN_BRACKET_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(「)([^」\\r\\n]*)(」)`, "gi");
@@ -89,15 +92,33 @@ const SECRET_CN_BRACKET_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEY
 const SECRET_HTML_QUOTE_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:(&quot;|&#34;)([^\\r\\n]*?)(\\5)|(&apos;|&#39;)([^\\r\\n]*?)(\\8))`, "gi");
 // Scheme + standalone quoted credential after a credential key (e.g. `token: Bearer "secret"` or `credential: Custom 'abc'`),
 // or explicit auth scheme + bare credential (e.g. `credential: Token abc123`).
-const SECRET_SCHEME_QUOTED_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:[A-Za-z][A-Za-z0-9_.-]*\\s+(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’)|(?:Bearer|Basic|Digest|Token|OAuth|ApiKey|Api-Key|Signature|HMAC|Negotiate|NTLM)\\s+[^\\s"'，,。;；]+)`, "gi");
+const SECRET_SCHEME_QUOTED_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:[A-Za-z][A-Za-z0-9_.-]*\\s+(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|\`${BT_VALUE_BODY}\`|“[^”\\r\\n]*”|‘[^’\\r\\n]*’)|(?:Bearer|Basic|Digest|Token|OAuth|ApiKey|Api-Key|Signature|HMAC|Negotiate|NTLM)\\s+[^\\s"'\`，,。;；]+)`, "gi");
 // Unclosed quoted credential value (e.g. truncated log/title): only fires when no
 // matching closing quote exists on the same line, redacting to line end so no tail leaks.
 const SECRET_UNCLOSED_ESC_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\")(?![^"\\r\\n]*\\\\")([^\\r\\n]+)`, "gi");
 const SECRET_UNCLOSED_ESC_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\')(?![^'\\r\\n]*\\\\')([^\\r\\n]+)`, "gi");
 const SECRET_UNCLOSED_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(")(?![^"\\r\\n]*")([^\\r\\n]+)`, "gi");
 const SECRET_UNCLOSED_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(')(?![^'\\r\\n]*')([^\\r\\n]+)`, "gi");
+const SECRET_UNCLOSED_BT_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\`)(?![^\`\\r\\n]*\`)([^\\r\\n]+)`, "gi");
 const SECRET_UNCLOSED_CN_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:(“)(?![^”\\r\\n]*”)|(‘)(?![^’\\r\\n]*’)|(「)(?![^」\\r\\n]*」))([^\\r\\n]+)`, "gi");
-const SECRET_ASSIGNMENT_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?!\\\\?["'“‘「])(${SECRET_VALUE}+)`, "gi");
+const SECRET_ASSIGNMENT_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?!\\\\?["'\`“‘「])(${SECRET_VALUE}+)`, "gi");
+// Legacy partial redaction cleanup: collapse `[redacted]` immediately followed by a
+// quoted credential tail (e.g. `Bearer [redacted]"secret"`, `password=[redacted]'secret'`,
+// `[redacted]\"secret\"`, or truncated `[redacted]"tail`). Negative lookbehind ensures
+// valid JSON/quoted wrappers like `{"Authorization": "[redacted]", "ok": true}` stay intact.
+const LEGACY_REDACTED_QUOTED_PATTERNS = [
+    new RegExp(`(?<!\\\\")\\[redacted\\]\\\\"${ESCAPED_DQ_BODY}\\\\"`, "gi"),
+    new RegExp(`(?<!\\\\')\\[redacted\\]\\\\'${ESCAPED_SQ_BODY}\\\\'`, "gi"),
+    new RegExp(`(?<!")\\[redacted\\]"${QUOTED_VALUE_BODY}"`, "gi"),
+    new RegExp(`(?<!')\\[redacted\\]'${SQ_VALUE_BODY}'`, "gi"),
+    new RegExp(`(?<!\`)\\[redacted\\]\`${BT_VALUE_BODY}\``, "gi"),
+    /\[redacted\]“[^”\r\n]*”/gi,
+    /\[redacted\]‘[^’\r\n]*’/gi,
+    /\[redacted\]「[^」\r\n]*」/gi,
+    /(?<!")\[redacted\]"(?![^"\r\n]*")[^\s,;\}\]\)\r\n][^\r\n]*/gi,
+    /(?<!')\[redacted\]'(?![^'\r\n]*')[^\s,;\}\]\)\r\n][^\r\n]*/gi,
+    /(?<!`)\[redacted\]`(?![^`\r\n]*`)[^\s,;\}\]\)\r\n][^\r\n]*/gi,
+];
 // Sensitive HTTP/auth/cookie/session headers whose entire value must be masked
 // as one unit while distinguishing outer wrapper quotes from inner parameter quotes.
 // Leading quote/backslash detection is done in O(1) via `match.index` lookup so the
@@ -105,25 +126,24 @@ const SECRET_ASSIGNMENT_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEY
 const SENSITIVE_HEADER_PREFIX = /(?<![A-Za-z0-9_-])(authorization|proxy-authorization|cookie|set-cookie|www-authenticate|proxy-authenticate|x-(?:(?:proxy-)?authorization|(?:[a-z0-9]+-)?(?:api[-_]?key|auth(?:[-_](?:token|key|secret))?|access[-_]?token|refresh[-_]?token|id[-_]?token|session(?:[-_]?(?:id|token|key|cookie))?|csrf[-_]?token|xsrf[-_]?token|security[-_]?token|webhook[-_]?secret|signature|cookie|secret[-_]?key)))\b(?:(\\*)(["'`]))?([ \t]*[:=：](?:[ \t]*|\r?\n[ \t]+))/gi;
 // Continuation right after a leading quoted token in an unquoted header: means
 // that first quote was a parameter/token quote (e.g. `Authorization: "Bearer" "secret"`,
-// `Authorization: "a" a"secret"`, `Authorization: "tok"; session=123`, `Cookie: "sid"="secret"`).
-const HEADER_CONTINUATION = /^(?:\s*=|\s*;\s*\S|\s*,\s*(?:[A-Za-z0-9_.-]+\s*=|["'][^"'\r\n]*["']\s*(?:=|,|;|$))|\s+[A-Za-z0-9_.-]*["'“‘=]|\s+[A-Za-z0-9._~+\/-]{3,})/;
+// `Authorization: '[redacted]'"secret"`, `Authorization: "a" a"secret"`, `Cookie: "sid"="secret"`).
+const HEADER_CONTINUATION = /^(?:\s*=|\s*;\s*\S|\s*,\s*(?:[A-Za-z0-9_.-]+\s*=|["'`][^"'`\r\n]*["'`]\s*(?:=|,|;|$))|\s*["'`“‘]|\s+[A-Za-z0-9_.-]*["'`“‘=]|\s+[A-Za-z0-9._~+\/-]{3,})/;
 // Digest/OAuth/Signature auth parameters (fallback when orphaned without a header name).
-const AUTH_PARAM_QUOTED_REDACT = new RegExp(`\\b(username|realm|nonce|uri|response|cnonce|opaque|qop|nc|algorithm|signature|keyId|oauth_token|oauth_signature|oauth_verifier|oauth_nonce|oauth_consumer_key|oauth_token_secret)\\s*=\\s*(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}')`, "gi");
-const AUTH_PARAM_UNQUOTED_REDACT = /\b(nonce|response|cnonce|opaque|signature|keyId|oauth_token|oauth_signature|oauth_verifier|oauth_nonce|oauth_consumer_key|oauth_token_secret)\s*=\s*([^\s"',;，。；\)\]\}`]+)/gi;
-// Standalone `Bearer <token>` / `Bearer "<token>"` / `Bearer '<token>'` (even without `Authorization:`).
-const BEARER_SCAN_PATTERN = new RegExp(`\\bBearer\\s+(?:\\\\"(${ESCAPED_DQ_BODY})\\\\"|\\\\'(${ESCAPED_SQ_BODY})\\\\'|"(${QUOTED_VALUE_BODY})"|'(${SQ_VALUE_BODY})'|“([^”\\r\\n]+)”|‘([^’\\r\\n]+)’|([A-Za-z0-9._~+\\/-]{8,}={0,2}))`, "gi");
-const BEARER_REDACT_PATTERN = new RegExp(`\\bBearer\\s+(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|[A-Za-z0-9._~+\\/-]{8,}={0,2})`, "gi");
+const AUTH_PARAM_QUOTED_REDACT = new RegExp(`\\b(username|realm|nonce|uri|response|cnonce|opaque|qop|nc|algorithm|signature|keyId|oauth_token|oauth_signature|oauth_verifier|oauth_nonce|oauth_consumer_key|oauth_token_secret)\\s*=\\s*(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|\`${BT_VALUE_BODY}\`)`, "gi");
+const AUTH_PARAM_UNQUOTED_REDACT = /\b(nonce|response|cnonce|opaque|signature|keyId|oauth_token|oauth_signature|oauth_verifier|oauth_nonce|oauth_consumer_key|oauth_token_secret)\s*=\s*([^\s"'`,;，。；\)\]\}`]+)/gi;
+// Standalone `Bearer <token>` / `Bearer "<token>"` / `Bearer '<token>'` / `` Bearer `<token>` ``.
+const BEARER_SCAN_PATTERN = new RegExp(`\\bBearer\\s+(?:\\\\"(${ESCAPED_DQ_BODY})\\\\"|\\\\'(${ESCAPED_SQ_BODY})\\\\'|"(${QUOTED_VALUE_BODY})"|'(${SQ_VALUE_BODY})'|\`(${BT_VALUE_BODY})\`|“([^”\\r\\n]+)”|‘([^’\\r\\n]+)’|([A-Za-z0-9._~+\\/-]{8,}={0,2}))`, "gi");
+const BEARER_REDACT_PATTERN = new RegExp(`\\bBearer\\s+(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|\`${BT_VALUE_BODY}\`|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|[A-Za-z0-9._~+\\/-]{8,}={0,2})`, "gi");
 // Standalone `Basic <base64>` (requires `=` padding, `+`/`/`, or mixed-case+digit so prose like "Basic authentication" is untouched).
-const BASIC_TOKEN_CANDIDATE = /\bBasic\s+(?:\\"([A-Za-z0-9+\/=_-]{6,})\\"|\\'([A-Za-z0-9+\/=_-]{6,})\\'|"([A-Za-z0-9+\/=_-]{6,})"|'([A-Za-z0-9+\/=_-]{6,})'|“([A-Za-z0-9+\/=_-]{6,})”|‘([A-Za-z0-9+\/=_-]{6,})’|([A-Za-z0-9+\/=_-]{8,}))/gi;
+const BASIC_TOKEN_CANDIDATE = /\bBasic\s+(?:\\"([A-Za-z0-9+\/=_-]{6,})\\"|\\'([A-Za-z0-9+\/=_-]{6,})\\'|"([A-Za-z0-9+\/=_-]{6,})"|'([A-Za-z0-9+\/=_-]{6,})'|`([A-Za-z0-9+\/=_-]{6,})`|“([A-Za-z0-9+\/=_-]{6,})”|‘([A-Za-z0-9+\/=_-]{6,})’|([A-Za-z0-9+\/=_-]{8,}))/gi;
 function looksLikeBase64Credential(value, quoted) {
     if (/={1,2}$/.test(value) && value.length >= (quoted ? 6 : 8))
         return true;
     if (/[+\/]/.test(value) && value.length >= (quoted ? 6 : 8))
         return true;
-    const minLen = quoted ? 8 : 12;
-    if (value.length < minLen)
+    if (value.length < 8)
         return false;
-    // Mixed case with an internal uppercase letter (typical base64 such as `dXNlcjpwYXNzMTIz`)
+    // Mixed case with an internal uppercase letter (typical base64 such as `dXNlcjpwYXNzMTIz` or `YTpiMTIz`)
     // or letters + digits avoids matching normal English words like "Basic authentication".
     const hasLower = /[a-z]/.test(value);
     const hasInternalUpper = /[A-Z]/.test(value.slice(1));
@@ -396,8 +416,8 @@ function scanSecrets(text) {
     BEARER_SCAN_PATTERN.lastIndex = 0;
     let bearerMatch = BEARER_SCAN_PATTERN.exec(text);
     while (bearerMatch) {
-        const quoted = bearerMatch[7] === undefined;
-        const val = String(bearerMatch[1] ?? bearerMatch[2] ?? bearerMatch[3] ?? bearerMatch[4] ?? bearerMatch[5] ?? bearerMatch[6] ?? bearerMatch[7] ?? "").trim();
+        const quoted = bearerMatch[8] === undefined;
+        const val = String(bearerMatch[1] ?? bearerMatch[2] ?? bearerMatch[3] ?? bearerMatch[4] ?? bearerMatch[5] ?? bearerMatch[6] ?? bearerMatch[7] ?? bearerMatch[8] ?? "").trim();
         if (val && !PLACEHOLDER_VALUE.test(val) && val.length >= (quoted ? 1 : 8)) {
             blockers.push("疑似包含Bearer 令牌");
             break;
@@ -408,8 +428,8 @@ function scanSecrets(text) {
     BASIC_TOKEN_CANDIDATE.lastIndex = 0;
     let basicMatch = BASIC_TOKEN_CANDIDATE.exec(text);
     while (basicMatch) {
-        const quoted = basicMatch[7] === undefined;
-        const val = String(basicMatch[1] ?? basicMatch[2] ?? basicMatch[3] ?? basicMatch[4] ?? basicMatch[5] ?? basicMatch[6] ?? basicMatch[7] ?? "").trim();
+        const quoted = basicMatch[8] === undefined;
+        const val = String(basicMatch[1] ?? basicMatch[2] ?? basicMatch[3] ?? basicMatch[4] ?? basicMatch[5] ?? basicMatch[6] ?? basicMatch[7] ?? basicMatch[8] ?? "").trim();
         if (val && !PLACEHOLDER_VALUE.test(val) && looksLikeBase64Credential(val, quoted)) {
             blockers.push("疑似包含Basic 认证凭据");
             break;
@@ -443,9 +463,12 @@ function scanSecrets(text) {
     let match = SECRET_ASSIGNMENT.exec(text);
     let assignmentHit = "";
     while (match) {
-        const keyword = String(match[1] || "").toLowerCase();
-        const quoted = match[9] === undefined;
-        const value = String(match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? match[7] ?? match[8] ?? match[9] ?? "").trim();
+        const inlineCode = match[1] !== undefined;
+        const keyword = String(inlineCode ? match[1] : (match[3] || "")).toLowerCase();
+        const quoted = inlineCode || match[12] === undefined;
+        const value = String(inlineCode
+            ? (match[2] ?? "")
+            : (match[4] ?? match[5] ?? match[6] ?? match[7] ?? match[8] ?? match[9] ?? match[10] ?? match[11] ?? match[12] ?? "")).trim();
         let placeholder = PLACEHOLDER_VALUE.test(value);
         // Allow documented auth header placeholders like `Authorization: Bearer <你的 token>` or
         // `Authorization: Basic <base64>` when the scheme is followed exclusively by a complete placeholder.
@@ -457,8 +480,8 @@ function scanSecrets(text) {
             }
             else if (/^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)$/i.test(value)) {
                 const after = text.slice(match.index + match[0].length);
-                const nextToken = after.match(/^[ \t]+(?:(<[^>]+>)|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;，。；\r\n]+))/);
-                const candidate = nextToken ? String(nextToken[1] ?? nextToken[2] ?? nextToken[3] ?? nextToken[4] ?? "").trim() : "";
+                const nextToken = after.match(/^[ \t]+(?:(<[^>]+>)|"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([^\s"'`,;，。；\r\n]+))/);
+                const candidate = nextToken ? String(nextToken[1] ?? nextToken[2] ?? nextToken[3] ?? nextToken[4] ?? nextToken[5] ?? "").trim() : "";
                 if (candidate && PLACEHOLDER_VALUE.test(candidate))
                     placeholder = true;
             }
@@ -495,6 +518,10 @@ function redactSecrets(text) {
     // Cookie, Set-Cookie, X-Auth-Token, X-Session-Id, etc.): separates outer wrapper
     // quotes from parameter/value quotes and collapses legacy partial headers too.
     out = redactHeaderValues(out);
+    // 1.5 Collapse legacy `[redacted]` immediately followed by a quoted value anywhere
+    // BEFORE plain assignment redaction so `[redacted]\"...\"` keeps its escape intact.
+    for (const legacyPattern of LEGACY_REDACTED_QUOTED_PATTERNS)
+        out = out.replace(legacyPattern, REDACTED_TEXT);
     // 2. Known token formats, URL credentials, standalone Bearer/Basic, phone & ID.
     for (const pattern of TOKEN_REDACT_PATTERNS)
         out = out.replace(pattern, REDACTED_TEXT);
@@ -508,9 +535,9 @@ function redactSecrets(text) {
     });
     out = out.replace(CLI_COOKIE_REDACT, (_m, prefix) => `${prefix}${REDACTED_TEXT}`);
     out = out.replace(BEARER_REDACT_PATTERN, REDACTED_TEXT);
-    out = out.replace(BASIC_TOKEN_CANDIDATE, (full, g1, g2, g3, g4, g5, g6, g7) => {
-        const quoted = g7 === undefined;
-        const val = g1 ?? g2 ?? g3 ?? g4 ?? g5 ?? g6 ?? g7 ?? "";
+    out = out.replace(BASIC_TOKEN_CANDIDATE, (full, g1, g2, g3, g4, g5, g6, g7, g8) => {
+        const quoted = g8 === undefined;
+        const val = g1 ?? g2 ?? g3 ?? g4 ?? g5 ?? g6 ?? g7 ?? g8 ?? "";
         return looksLikeBase64Credential(val, quoted) ? REDACTED_TEXT : full;
     });
     out = out.replace(PHONE_REDACT_PATTERN, REDACTED_TEXT);
@@ -518,13 +545,15 @@ function redactSecrets(text) {
     // 3. Orphaned auth/Digest/OAuth parameter assignments (quoted & unquoted).
     out = out.replace(AUTH_PARAM_QUOTED_REDACT, (_m, key) => `${key}=${REDACTED_TEXT}`);
     out = out.replace(AUTH_PARAM_UNQUOTED_REDACT, (_m, key) => `${key}=${REDACTED_TEXT}`);
-    // 4. Plain & quoted credential / session parameter assignments: escaped JSON
-    // quotes, double/single/Chinese/HTML quotes, scheme+quoted values, unclosed
-    // quotes, and bare tokens.
+    // 4. Plain, inline-code & quoted credential / session parameter assignments:
+    // inline code (`password=secret`), escaped JSON quotes, double/single/backtick/
+    // Chinese/HTML quotes, scheme+quoted values, unclosed quotes, and bare tokens.
+    out = out.replace(SECRET_INLINE_CODE_REDACT, (_m, bt1, key, sep, _val, bt2) => `${bt1}${key}${sep}${REDACTED_TEXT}${bt2}`);
     out = out.replace(SECRET_ESC_DQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
     out = out.replace(SECRET_ESC_SQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
     out = out.replace(SECRET_DQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
     out = out.replace(SECRET_SQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_BT_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
     out = out.replace(SECRET_CN_DQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
     out = out.replace(SECRET_CN_SQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
     out = out.replace(SECRET_CN_BRACKET_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
@@ -538,6 +567,7 @@ function redactSecrets(text) {
     out = out.replace(SECRET_UNCLOSED_ESC_SQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
     out = out.replace(SECRET_UNCLOSED_DQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
     out = out.replace(SECRET_UNCLOSED_SQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_UNCLOSED_BT_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
     out = out.replace(SECRET_UNCLOSED_CN_REDACT, (_m, q1, key, q2, sep, qt1, qt2, qt3) => `${q1}${key}${q2}${sep}${qt1 || qt2 || qt3 || ""}${REDACTED_TEXT}`);
     out = out.replace(SECRET_ASSIGNMENT_REDACT, (_m, q1, key, q2, sep) => `${q1}${key}${q2}${sep}${REDACTED_TEXT}`);
     return out;

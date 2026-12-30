@@ -36,6 +36,9 @@ const ctx = {
     spaceReadFailed: false,
     lastKnownSpaceSkillIds: null,
     spaceOverflowDropped: [],
+    spaceOverflowPaused: false,
+    spaceOverflowInfo: null,
+    spaceOverflowNotified: false,
     recentAutoSpacePushes: [],
     spaceAutoPushPausedUntil: 0,
     catalogLogged: false,
@@ -129,6 +132,9 @@ function resetRuntime() {
     ctx.spaceReadFailed = false;
     ctx.lastKnownSpaceSkillIds = null;
     ctx.spaceOverflowDropped = [];
+    ctx.spaceOverflowPaused = false;
+    ctx.spaceOverflowInfo = null;
+    ctx.spaceOverflowNotified = false;
     ctx.recentAutoSpacePushes = [];
     ctx.spaceAutoPushPausedUntil = 0;
     ctx.catalogLogged = false;

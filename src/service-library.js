@@ -790,9 +790,16 @@ function libraryDelete(idInput) {
             (0, logger_js_1.logWarn)("library", "not-found", (0, model_js_1.isValidSkillId)(id) ? { action: "delete", id } : { action: "delete", idChars: id.length });
             return { ok: false, error: "技能不存在" };
         }
+        const wasOverflowPaused = runtime_js_1.ctx.spaceOverflowPaused === true;
         current.skills.splice(index, 1);
         runtime_js_1.ctx.spaceTombstones.set(id, Date.now());
-        await (0, store_js_1.persistLibraryIfChanged)();
+        if (wasOverflowPaused) {
+            await (0, store_js_1.persistLibraryLocalOnly)();
+            await (0, sync_js_1.runSpaceSync)();
+        }
+        else {
+            await (0, store_js_1.persistLibraryIfChanged)();
+        }
         (0, logger_js_1.logInfo)("library", "deleted", { id, remaining: current.skills.length });
         return { ok: true, id };
     });

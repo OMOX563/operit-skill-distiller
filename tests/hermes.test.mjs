@@ -836,4 +836,84 @@ export const hermesTests = [
         traces.clearTrace("chat-rt");
         assert.deepEqual(traces.getRecentToolNames("chat-rt"), ["pdf_toolbox"]);
     }],
+
+    ["SYNC-03: Multi-device sync >40 skills pauses overwrite without dropping old skills, notifies user, and auto-resumes after cleanup", async () => {
+        const makeSkill = (id, updatedAt) => ({
+            id,
+            description: `技能 ${id}`,
+            content: `## 何时使用\n${id}\n## 步骤\n1. 执行 ${id}\n## 验证\n通过`,
+            enabled: true,
+            createdAt: 1000,
+            updatedAt,
+            version: 1,
+            category: "",
+            tags: [],
+            triggers: [],
+            platforms: [],
+            requiresTools: [],
+            files: [],
+            archived: false,
+            history: [],
+        });
+
+        // Local has 25 skills, remote Space has 20 distinct skills -> union = 45 > 40
+        const localSkills = Array.from({ length: 25 }, (_, i) => makeSkill(`local_${String(i + 1).padStart(2, "0")}`, 2000 + i));
+        const remoteSkills = Array.from({ length: 20 }, (_, i) => makeSkill(`remote_${String(i + 1).padStart(2, "0")}`, 5000 + i));
+        let spaceFile = JSON.stringify({
+            version: 1,
+            updatedAt: 9000,
+            deviceId: "dev-remote",
+            deleted: [],
+            skills: remoteSkills,
+        });
+        let spaceWrites = 0;
+
+        const { notifications } = createMockHost(null, { version: 3, skills: localSkills });
+        globalThis.ToolPkg.getSpaceDataDir = () => "/space_overflow";
+        globalThis.Tools.Files = {
+            exists: async () => ({ exists: true }),
+            read: async () => ({ content: spaceFile }),
+            write: async (_p, content) => {
+                spaceWrites += 1;
+                spaceFile = content;
+                return { ok: true };
+            },
+        };
+        service.resetForTests();
+
+        // Sync detects 45 > 40: MUST keep all 25 local skills, NOT overwrite Space, and notify user once
+        const syncRes = await service.syncLibraryFromSpace();
+        assert.equal(syncRes.ok, false);
+        assert.equal(syncRes.paused, true);
+        assert.ok(String(syncRes.warning).includes("45") && String(syncRes.warning).includes("40"));
+        assert.equal(spaceWrites, 0, "Overflow sync MUST NOT overwrite shared Space file");
+        assert.equal(notifications.length, 1, "User must be notified when sync pauses due to >40 skills");
+
+        const listDuringPause = await service.libraryList();
+        assert.equal(listDuringPause.length, 25, "All 25 existing local skills must be preserved");
+        assert.ok(listDuringPause.some(s => s.id === "local_01"), "Oldest local skill must NOT be dropped");
+
+        const st = await service.status();
+        assert.equal(st.spaceSync?.paused, true);
+        assert.equal(st.spaceSync?.total, 45);
+
+        // Local edits while paused must NOT overwrite Space
+        await service.librarySetEnabled("local_01", false);
+        assert.equal(spaceWrites, 0, "Local edit while overflow-paused must NOT overwrite Space");
+
+        // User deletes 5 local skills -> union drops from 45 to 40 -> 5th delete auto-resumes sync cleanly!
+        for (let i = 1; i <= 4; i++) {
+            await service.libraryDelete(`local_${String(i).padStart(2, "0")}`);
+            assert.equal(spaceWrites, 0, `Still >40 after ${i} deletes; Space must stay paused`);
+        }
+        await service.libraryDelete("local_05");
+        assert.equal(spaceWrites, 1, "Once union drops to 40, sync must automatically resume and push");
+
+        const listAfterResume = await service.libraryList();
+        assert.equal(listAfterResume.length, 40);
+        assert.ok(listAfterResume.some(s => s.id === "local_06"));
+        assert.ok(listAfterResume.some(s => s.id === "remote_01"));
+        const stAfter = await service.status();
+        assert.equal(stAfter.spaceSync, undefined);
+    }],
 ];
