@@ -1,4 +1,4 @@
-# Install Guide · Operit2 Skill Distiller (经验沉淀器) v1.0.8
+# Install Guide · Operit2 Skill Distiller (经验沉淀器) v1.0.9
 
 This document is both human documentation and an **install script for the model**: every step is written as `operit_editor` / `workflow` commands that Operit2's AI can execute directly.
 
@@ -13,7 +13,7 @@ This document is both human documentation and an **install script for the model*
 
 | Component | Where to get it | Required |
 | --- | --- | --- |
-| Plugin `skill_distiller-v1.0.8.toolpkg` | Release: https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.8/skill_distiller-v1.0.8.toolpkg (or the Operit2 market, see 0.3) | **Required** |
+| Plugin `skill_distiller-v1.0.9.toolpkg` | Release: https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/skill_distiller-v1.0.9.toolpkg (or the Operit2 market, see 0.3) | **Required** |
 | Companion Skill `SKILL.md` (`skill_creator`) | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md | **Required (tightly coupled with the plugin)** |
 | Official subagent plugin `com.operit.subagents ≥ 0.1.7` | Plugin store / package manager | **Required** |
 | Curator workflow `workflows/skill-library-weekly-curator.json` | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json | Recommended (weekly curation) |
@@ -23,13 +23,13 @@ This document is both human documentation and an **install script for the model*
 
 ### 0.1 Download the files
 
-Humans: open the release page in a browser and download `skill_distiller-v1.0.8.toolpkg` and `SKILL.md` to the phone (e.g. `/sdcard/Download/`).
+Humans: open the release page in a browser and download `skill_distiller-v1.0.9.toolpkg` and `SKILL.md` to the phone (e.g. `/sdcard/Download/`).
 
 Models: use the terminal:
 
 ```bash
-curl -L -o /sdcard/Download/skill_distiller-v1.0.8.toolpkg \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.8/skill_distiller-v1.0.8.toolpkg
+curl -L -o /sdcard/Download/skill_distiller-v1.0.9.toolpkg \
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/skill_distiller-v1.0.9.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
   https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md
 curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
@@ -70,7 +70,7 @@ Have Operit2's AI use `operit_editor`:
 Have the AI run:
 
 ```
-args: ["package","import","/sdcard/Download/skill_distiller-v1.0.8.toolpkg"]
+args: ["package","import","/sdcard/Download/skill_distiller-v1.0.9.toolpkg"]
 args: ["package","enable","com.operit2.skill_distiller"]
 args: ["package","list"]                                  # confirm enabled: true
 args: ["package","show","com.operit2.skill_distiller"]    # see subpackage skill_distiller and tool names
