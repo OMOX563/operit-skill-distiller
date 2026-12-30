@@ -1,39 +1,39 @@
-# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.0.9
+# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.0.10
 
 这份文档既是给人看的说明，也是**给模型执行的安装脚本**：每一步都写成了 `operit_editor` / `workflow` 可直接执行的命令。
 
 **推荐用法**：把整篇文档（或下面这个地址）交给 Operit2 的 AI，说一句「按这份安装说明帮我安装」，让它逐步执行并在每一步回报结果：
 
-- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/INSTALL.md ）
+- 安装说明地址（中文）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.md（也可直接下载 Release 资产 `INSTALL.md`：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.10/INSTALL.md ）
 - 安装说明地址（English）：https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/INSTALL.en.md
 
 ## 0. 你需要的东西（全部）
 
 | 组件 | 从哪来 | 必需 |
 | --- | --- | --- |
-| 插件 `skill_distiller-v1.0.9.toolpkg` | Release：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/skill_distiller-v1.0.9.toolpkg<br>或插件商店（见 0.3） | **必需** |
+| 插件 `skill_distiller-v1.0.10.toolpkg` | Release：https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.10/skill_distiller-v1.0.10.toolpkg<br>或插件商店（见 0.3） | **必需** |
 | 配套 Skill `SKILL.md`（`skill_creator`） | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md | **必需（与插件强关联）** |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** |
 | 工作流 `workflows/skill-library-weekly-curator.json` | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json | 推荐（每周自动整理技能库） |
 
 - 项目主页：https://github.com/OMOX563/operit-skill-distiller
 - 全部 Release：https://github.com/OMOX563/operit-skill-distiller/releases
-- Release 资产里直接有：`skill_distiller-v1.0.9.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
+- Release 资产里直接有：`skill_distiller-v1.0.10.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库）
 - 纯英文仓库（English-only docs）：https://github.com/OMOX563/operit-skill-distiller-en
 
 ### 0.1 下载文件
 
-人类：浏览器打开 Release 页面，下载 `skill_distiller-v1.0.9.toolpkg` 和 `SKILL.md` 到手机（如 `/sdcard/Download/`）。
+人类：浏览器打开 Release 页面，下载 `skill_distiller-v1.0.10.toolpkg` 和 `SKILL.md` 到手机（如 `/sdcard/Download/`）。
 
 模型：可以用终端直接下载：
 
 ```bash
-curl -L -o /sdcard/Download/skill_distiller-v1.0.9.toolpkg \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/skill_distiller-v1.0.9.toolpkg
+curl -L -o /sdcard/Download/skill_distiller-v1.0.10.toolpkg \
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.10/skill_distiller-v1.0.10.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/SKILL.md
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.10/SKILL.md
 curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.9/skill-library-weekly-curator.json
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.0.10/skill-library-weekly-curator.json
 ```
 
 > 手机上的 GitHub 直连不稳定时，可在任意能访问 GitHub 的机器上下载后再传到手机；也可以用插件商店（0.3）只装插件，但 **Skill 仍必须按第 1 步手动安装**。

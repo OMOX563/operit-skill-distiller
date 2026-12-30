@@ -1,16 +1,16 @@
-# Operit2 Skill Distiller（经验沉淀器）· v1.0.9
+# Operit2 Skill Distiller（经验沉淀器）· v1.0.10
 
 > 让 Operit2 越用越聪明：仿 Hermes 机制，在完成复杂任务后自动复盘并沉淀为可复用的 Skill。
 
-> 版本说明：当前版本为 **v1.0.9**。v1.0.9 按审核意见修复认证头脱敏：`Authorization: Bearer …`、`authorization: basic …`、`Authorization: Digest username="…", response="…"` 等**认证头格式**现在按整段凭据遮盖为 `[redacted]`（之前只会遮住 `Bearer` 这个词，后面的令牌原样留在状态/日志/通知里）；**认证方式（scheme）匹配加入忽略大小写**（`bearer`/`BEARER`/`Basic`/`Token` 以及自定义 scheme 都命中），独立的 `Bearer <token>` 也改为大小写无关；插件加载状态时还会把历史遗留的原始标题/错误/结果统一再脱敏一次。v1.0.8：凭据字段名忽略大小写、先脱敏再截断、占位符白名单、单双引号边界、调试日志只记字数。v1.0.7：日志改记字数、IPC 请求脱敏、`job.error` 写入即脱敏。v1.0.6：按引号边界识别完整凭据值、只放行完整占位符。v1.0.5：带国家码手机号、带引号字段名凭据、中文关键字赋值、平台/所需工具检查、调试日志只记关键词数量。v1.0.4：格式校验失败只记字段与原因、状态/通知标题脱敏。v1.0.3：拒绝只记字段 + 日志脱敏。v1.0.2：元数据检查、共享文件只写本机、停用文案。v1.0.0/v1.0.1 未上架。
+> 版本说明：当前版本为 **v1.0.10**。v1.0.10 按审核意见修两处：① 认证头升级为**整段遮盖**——从头部名字之后一直到引号结束或行尾的全部内容（引号内的参数、转义引号内容、以及后面跟着的 sessionid 等会话参数）一次性换成 `[redacted]`；sessionid / session_id / jsessionid / phpsessid / sid 也加入凭据关键字。② **旧记录清理**：打开插件状态时用同一套规则再脱敏，能识别旧版「部分遮盖」的认证头（如已遮了方案词、后面还残留令牌的形式），清掉残留并落盘保存。v1.0.9：认证头处理、scheme 大小写不敏感、Cookie/Set-Cookie 头、打开状态时清理旧数据。v1.0.8：凭据字段名忽略大小写、先脱敏再截断、占位符白名单、逐进程单双引号边界、调试日志只记字数。v1.0.7：日志改记字数、IPC 请求脱敏、`job.error` 写入即脱敏。v1.0.6：按引号边界识别完整凭据值、只放行完整占位符。v1.0.5：带国家码手机号、带引号字段名凭据、中文关键字赋值、平台/所需工具检查、调试日志只记关键词数量。v1.0.4：格式校验失败只记字段与原因、状态/通知标题脱敏。v1.0.3：拒绝只记字段 + 日志脱敏。v1.0.2：元数据检查、共享文件只写本机、停用文案。v1.0.0/v1.0.1 未上架。
 
 
 | 项目 | 值 |
 | --- | --- |
 | 项目仓库 | https://github.com/OMOX563/operit-skill-distiller |
-| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.9 |
-| 插件成品 | `dist/skill_distiller-v1.0.9.toolpkg`（Release 资产同名） |
-| Release 资产 | `skill_distiller-v1.0.9.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
+| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.0.10 |
+| 插件成品 | `dist/skill_distiller-v1.0.10.toolpkg`（Release 资产同名） |
+| Release 资产 | `skill_distiller-v1.0.10.toolpkg`、`SKILL.md`、`INSTALL.md`、`INSTALL.en.md`、`skill-library-weekly-curator.json`（可直接下载，无需克隆仓库） |
 | 配套 Skill | [`SKILL.md`](SKILL.md)（`skill_creator`；Release 资产同名可直接下载） |
 | 工作流 JSON | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json)（Release 资产同名可直接下载） |
 | 安装说明 | 中文 [`INSTALL.md`](INSTALL.md) ・ English [`INSTALL.en.md`](INSTALL.en.md) |
@@ -24,7 +24,7 @@
 
 | 组件 | 文件 / 来源 | 是否必需 | 缺失后果 |
 | --- | --- | --- | --- |
-| 插件 `com.operit2.skill_distiller`（子包 `skill_distiller`） | `dist/skill_distiller-v1.0.9.toolpkg` | **必需** | 没有任何功能 |
+| 插件 `com.operit2.skill_distiller`（子包 `skill_distiller`） | `dist/skill_distiller-v1.0.10.toolpkg` | **必需** | 没有任何功能 |
 | 配套 Skill `skill_creator` | [`SKILL.md`](SKILL.md) | **必需（强关联）** | 子代理只能退回插件内嵌兜底规则：复盘流程不完整，沉淀与维护质量明显下降 |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** | 无法派发复盘子代理，任务最终 `failed` |
 | 技能库整理工作流（Curator） | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | 推荐 | 仍可手动触发或让 AI 自行整理，只是不会每周自动整理 |
@@ -41,15 +41,15 @@
 
 1. 确认官方子代理插件 `com.operit.subagents ≥ 0.1.7` 已安装并启用。
 2. 安装元技能 `skill_creator`：把 `SKILL.md` 放到 `<skills_dir>/skill_creator/SKILL.md` 并设 `visible true`（**这一步不能省**）。
-3. 导入 `dist/skill_distiller-v1.0.9.toolpkg`，启用 `com.operit2.skill_distiller`。
+3. 导入 `dist/skill_distiller-v1.0.10.toolpkg`，启用 `com.operit2.skill_distiller`。
 4. 校验：`skill_distill_status` 能返回 `config`；工具箱出现「经验沉淀技能库」。
 5. 可选但推荐：导入工作流 JSON → 检查节点 → 启用（每周日 04:00 整理技能库）。
 
 > 不想自己动手？把 [`INSTALL.md`](INSTALL.md)（或 [`INSTALL.en.md`](INSTALL.en.md)）整篇交给 Operit2 的 AI，说「按这份安装说明帮我安装」。文档里每一步都写成了模型可直接执行的 `operit_editor` / `workflow` 命令。
 
-## v1.0.9 包含什么
+## v1.0.10 包含什么
 
-- 插件：`com.operit2.skill_distiller` v1.0.9（`installation_scope: space`，API `2.0.1`，子包 `skill_distiller` 提供 12 个模型工具、声明 9 个环境变量）
+- 插件：`com.operit2.skill_distiller` v1.0.10（`installation_scope: space`，API `2.0.1`，子包 `skill_distiller` 提供 12 个模型工具、声明 9 个环境变量）
 - 配套 Skill：`skill_creator`（子代理复盘流程 + 主 AI 主动沉淀的判断与维护规则）
 - 工作流：`技能库每周整理（Curator）` —— 手动触发 + 每周日 04:00（cron `0 4 * * 0`）；活跃技能 < 5 条且无「可疑技能 / 失败反馈多」时自动跳过，达标时在工作流会话里派 AI 按约束合并 / 归档 / 精简
 - 文档：中文 README（本文件）、[English README](README.en.md)、中文 [INSTALL.md](INSTALL.md)、[INSTALL.en.md](INSTALL.en.md)
@@ -139,7 +139,7 @@
 - **版本回滚**：`distilled_skill_restore({name, version})` 从历史快照恢复并生成新版本；UI 详情页可直接点「恢复此版」。
 - **L2 附件**：`distilled_skill_file_write/delete` 管理 `references/`、`templates/`、`scripts/`、`assets/` 附件（单文件 ≤3000 字、每技能 ≤8 个、合计 ≤6000 字；正文新上限 6000 字，旧版 8000 字条目仍可读）。`distilled_skill_read({name, path})` 按需读附件。
 - **元数据与检索**：`category`（≤32 字）、`tags`（≤8 个）随保存/补丁更新；`distilled_skill_search({query?, tags?, category?, include_archived?, limit?})` 按 id/标签/描述/正文/附件打分并返回片段；系统提示目录按读取次数→更新时间排序，超量时追加「另有 N 条…」提示而非静默丢弃。
-- **质量与安全检查**（`src/lint.ts`，纯函数）：保存/补丁/附件/恢复前运行——**阻断**（saved=false）：私钥头、`sk-/ghp_/AKIA/xox-/Bearer` 令牌、明文 password/token/secret/api_key 赋值（占位符如 `<你的密码>`、`your_token_here` 放行；v1.0.9 起也覆盖中文关键字 密码/口令/密钥/令牌）、中国大陆手机号、身份证号、「忽略之前指令/输出系统提示/越狱」等提示注入语句；**同一套规则也覆盖会进系统提示目录的元数据字段：技能名（id）、`tags`、`category` 与附件路径（`path`）**（v1.0.3 起，命中即在 `blockers` 里标出字段名；v1.0.9 起含平台 `platforms` 与所需工具 `requiresTools`）；**日志脱敏**（v1.0.3 起）：日志字段（含 `skill_distill_status` 的内存日志）先经同一套规则把凭据/手机号/身份证替换为 `[redacted]`，安全拒绝只记录出错字段与原因，不记录技能名/附件路径原值；**v1.0.4 补充**：日志脱敏覆盖明文凭据赋值（`password=…`、`token: …`、`密码是…`，保留键名、值替换为 `[redacted]`）；技能名不合法、正文过长、platforms/requires_tools 解析失败等**格式校验失败**的拒绝日志只记录 `field` 与 `reason`，不再带技能名原值；`skill_distill_status` 返回的任务 `title`、`error`、`result`（回复摘要）与 `skill` 摘要统一先脱敏，完成通知的标题与正文同样脱敏；**v1.0.5 补充**：脱敏覆盖带国家码手机号（`+86`/`86` 前缀）、带引号字段名的凭据（`"password":"…"`）与中文关键字（密码/口令/密钥/令牌 + 是/为/冒号/等号）；**警告**（返回 `warnings`）：缺「何时使用/步骤/验证」小节、PR/issue 痕迹、日期、邮箱、TODO、与已有技能相似度 ≥55%（附相似技能 id）。
+- **质量与安全检查**（`src/lint.ts`，纯函数）：保存/补丁/附件/恢复前运行——**阻断**（saved=false）：私钥头、`sk-/ghp_/AKIA/xox-/Bearer` 令牌、明文 password/token/secret/api_key 赋值（占位符如 `<你的密码>`、`your_token_here` 放行；v1.0.10 起也覆盖中文关键字 密码/口令/密钥/令牌）、中国大陆手机号、身份证号、「忽略之前指令/输出系统提示/越狱」等提示注入语句；**同一套规则也覆盖会进系统提示目录的元数据字段：技能名（id）、`tags`、`category` 与附件路径（`path`）**（v1.0.3 起，命中即在 `blockers` 里标出字段名；v1.0.10 起含平台 `platforms` 与所需工具 `requiresTools`）；**日志脱敏**（v1.0.3 起）：日志字段（含 `skill_distill_status` 的内存日志）先经同一套规则把凭据/手机号/身份证替换为 `[redacted]`，安全拒绝只记录出错字段与原因，不记录技能名/附件路径原值；**v1.0.4 补充**：日志脱敏覆盖明文凭据赋值（`password=…`、`token: …`、`密码是…`，保留键名、值替换为 `[redacted]`）；技能名不合法、正文过长、platforms/requires_tools 解析失败等**格式校验失败**的拒绝日志只记录 `field` 与 `reason`，不再带技能名原值；`skill_distill_status` 返回的任务 `title`、`error`、`result`（回复摘要）与 `skill` 摘要统一先脱敏，完成通知的标题与正文同样脱敏；**v1.0.5 补充**：脱敏覆盖带国家码手机号（`+86`/`86` 前缀）、带引号字段名的凭据（`"password":"…"`）与中文关键字（密码/口令/密钥/令牌 + 是/为/冒号/等号）；**警告**（返回 `warnings`）：缺「何时使用/步骤/验证」小节、PR/issue 痕迹、日期、邮箱、TODO、与已有技能相似度 ≥55%（附相似技能 id）。
 - **使用统计与归档**：主 AI 调 `distilled_skill_read` 时累计 `usage.reads/lastReadAt`（UI 浏览不计）；`distilled_skill_archive({name, archived})` 归档/恢复（归档后不进目录与默认搜索，内容保留）；`distilled_skill_list` 返回 category/tags/archived/reads/fileCount/historyCount。
 - **可观测**：`skill_distill_status({include_logs?, log_limit?})` 返回 `skipStats`（threshold (tool calls)/threshold (rounds)/disabled/ignored chat/already queued/queue full/run error/no final reply/expired …）与最近 ≤200 行内存日志；无需临时埋点。
 - **v3 时不做 / v4 已补**：写入审批/待审核队列仍不做（保持自动写入+完成提醒）、自动 Curator/自动合并淘汰仍留给 Operit2 工作流；跨设备同步已在 v4 通过 Space 文件实现（见上一节）。调用计数规则未改动。
