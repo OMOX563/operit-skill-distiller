@@ -1,0 +1,676 @@
+"use strict";
+/**
+ * Content checks run before a distilled skill is stored (pure, unit-testable):
+ * - blockers: secrets / credential-looking values and prompt-override phrases
+ *   that must never reach the system prompt catalog;
+ * - warnings: advisory quality hints (missing sections, incident-log traces,
+ *   similarity to an existing skill) returned to the subagent so it can fix
+ *   them on the next call.
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.scanSecrets = scanSecrets;
+exports.scanInjection = scanInjection;
+exports.redactSecrets = redactSecrets;
+exports.redactDeep = redactDeep;
+exports.tokenSet = tokenSet;
+exports.jaccard = jaccard;
+exports.lintSkill = lintSkill;
+exports.lintMetadata = lintMetadata;
+exports.formatLintFeedback = formatLintFeedback;
+const model_js_1 = require("./model.js");
+// Only complete placeholders are allowed: angle/quoted-shaped wildcards, a
+// pure mask of stars/x/ellipsis, bare booleans, the word placeholder/example/env,
+// a closed list of `your_<credential>[_here]` names, and the Chinese words for
+// empty/unset. Prefix-plus-anything rules (example.*, your.*) are gone on
+// purpose: they let real passwords that merely start with a known word through.
+const PLACEHOLDER_VALUE = /^(?:<[^>]*>|\*+|x{3,}|●+|…+|\.{3,}|null|none|true|false|placeholder|example|env|environment|env[._ -]?(?:var|value)|your(?:[_-](?:password|passwd|pwd|token|secret|api[_-]?key|apikey|credential|key|value|session|session[_-]?id|here)){1,3}|占位符?|示例|你的(?:密码|口令|密钥|令牌|凭据|凭证|会话(?:id)?)|空|无|未设置|未填|不填|置空|\[redacted\])$/i;
+const EN_SECRET_KEYS = [
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "token",
+    "api[_-]?key",
+    "apikey",
+    "access[_-]?key",
+    "secret[_-]?key",
+    "private[_-]?key",
+    "signing[_-]?key",
+    "encryption[_-]?key",
+    "authorization",
+    "proxy[_-]?authorization",
+    "cookie",
+    "set-cookie",
+    "session(?:[_-]?(?:id|token|key|secret|cookie))?",
+    "sess[_-]?id",
+    "sessid",
+    "jsessionid",
+    "phpsessid",
+    "aspsessionid",
+    "asp\\.net_sessionid",
+    "(?<![A-Za-z])sid",
+    "csrf(?:[_-]?token)?",
+    "xsrf(?:[_-]?token)?",
+    "credentials?",
+    "jwt",
+    "auth[_-]?code",
+].join("|");
+const CN_SECRET_KEYS = "密码|口令|密钥|令牌|凭据|凭证|会话(?:id|ID|令牌|密钥|号)?";
+const ASSIGN_SEP = "[ \\t]*(?:[:=：]|是|为)[ \\t]*";
+const SECRET_VALUE = "[^\\s\"'`，,。;；]";
+const QUOTED_VALUE_BODY = `(?:[^"\\\\\\r\\n]|\\\\.)*`;
+/**
+ * Single-quoted body: same shape as the double-quoted one, but it ends at an
+ * unescaped single quote — so a double quote is a plain character inside it.
+ */
+const SQ_VALUE_BODY = `(?:[^'\\\\\\r\\n]|\\\\.)*`;
+/** Strictly disjoint linear-time O(n) escaped JSON string bodies (stops at single `\"`, not `\\\"`). */
+const ESCAPED_DQ_BODY = `(?:[^"\\\\\\r\\n]+|\\\\+(?![\\\\"\\r\\n])|(?:\\\\\\\\)+\\\\")*`;
+const ESCAPED_SQ_BODY = `(?:[^'\\\\\\r\\n]+|\\\\+(?![\\\\'\\r\\n])|(?:\\\\\\\\)+\\\\')*`;
+const KEY_OPEN_QUOTE = `(?:\\\\?["'])?`;
+const KEY_CLOSE_QUOTE = `(?:\\\\?["'])?`;
+/**
+ * Scan pattern: a credential keyword (English or Chinese, optionally quoted or
+ * JSON-escaped quoted) followed by `:`/`=`/`：`/`是`/`为` and a quoted value
+ * (double, single, escaped JSON, or Chinese/fullwidth quotes) or an unquoted
+ * token.
+ */
+const SECRET_ASSIGNMENT = new RegExp(`${KEY_OPEN_QUOTE}(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})${KEY_CLOSE_QUOTE}${ASSIGN_SEP}(?:\\\\"(${ESCAPED_DQ_BODY})\\\\"|\\\\'(${ESCAPED_SQ_BODY})\\\\'|"(${QUOTED_VALUE_BODY})"|'(${SQ_VALUE_BODY})'|“([^”\\r\\n]*)”|‘([^’\\r\\n]*)’|「([^」\\r\\n]*)」|(${SECRET_VALUE}+))`, "gi");
+/** Redaction variants: quoted values are matched whole up to their matching closing quote. */
+const SECRET_ESC_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\")(${ESCAPED_DQ_BODY})(\\\\")`, "gi");
+const SECRET_ESC_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\')(${ESCAPED_SQ_BODY})(\\\\')`, "gi");
+const SECRET_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(")(${QUOTED_VALUE_BODY})(")`, "gi");
+const SECRET_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(')(${SQ_VALUE_BODY})(')`, "gi");
+const SECRET_CN_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(“)([^”\\r\\n]*)(”)`, "gi");
+const SECRET_CN_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(‘)([^’\\r\\n]*)(’)`, "gi");
+const SECRET_CN_BRACKET_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(「)([^」\\r\\n]*)(」)`, "gi");
+// HTML-entity-quoted credentials (e.g. `password=&quot;my secret&quot;` or `token=&#39;abc&#39;`).
+const SECRET_HTML_QUOTE_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:(&quot;|&#34;)([^\\r\\n]*?)(\\5)|(&apos;|&#39;)([^\\r\\n]*?)(\\8))`, "gi");
+// Scheme + standalone quoted credential after a credential key (e.g. `token: Bearer "secret"` or `credential: Custom 'abc'`),
+// or explicit auth scheme + bare credential (e.g. `credential: Token abc123`).
+const SECRET_SCHEME_QUOTED_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:[A-Za-z][A-Za-z0-9_.-]*\\s+(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’)|(?:Bearer|Basic|Digest|Token|OAuth|ApiKey|Api-Key|Signature|HMAC|Negotiate|NTLM)\\s+[^\\s"'，,。;；]+)`, "gi");
+// Unclosed quoted credential value (e.g. truncated log/title): only fires when no
+// matching closing quote exists on the same line, redacting to line end so no tail leaks.
+const SECRET_UNCLOSED_ESC_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\")(?![^"\\r\\n]*\\\\")([^\\r\\n]+)`, "gi");
+const SECRET_UNCLOSED_ESC_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(\\\\')(?![^'\\r\\n]*\\\\')([^\\r\\n]+)`, "gi");
+const SECRET_UNCLOSED_DQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(")(?![^"\\r\\n]*")([^\\r\\n]+)`, "gi");
+const SECRET_UNCLOSED_SQ_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(')(?![^'\\r\\n]*')([^\\r\\n]+)`, "gi");
+const SECRET_UNCLOSED_CN_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?:(“)(?![^”\\r\\n]*”)|(‘)(?![^’\\r\\n]*’)|(「)(?![^」\\r\\n]*」))([^\\r\\n]+)`, "gi");
+const SECRET_ASSIGNMENT_REDACT = new RegExp(`(${KEY_OPEN_QUOTE})(${EN_SECRET_KEYS}|${CN_SECRET_KEYS})(${KEY_CLOSE_QUOTE})(${ASSIGN_SEP})(?!\\\\?["'“‘「])(${SECRET_VALUE}+)`, "gi");
+// Sensitive HTTP/auth/cookie/session headers whose entire value must be masked
+// as one unit while distinguishing outer wrapper quotes from inner parameter quotes.
+// Leading quote/backslash detection is done in O(1) via `match.index` lookup so the
+// regex never backtracks on long backslash sequences.
+const SENSITIVE_HEADER_PREFIX = /(?<![A-Za-z0-9_-])(authorization|proxy-authorization|cookie|set-cookie|www-authenticate|proxy-authenticate|x-(?:(?:proxy-)?authorization|(?:[a-z0-9]+-)?(?:api[-_]?key|auth(?:[-_](?:token|key|secret))?|access[-_]?token|refresh[-_]?token|id[-_]?token|session(?:[-_]?(?:id|token|key|cookie))?|csrf[-_]?token|xsrf[-_]?token|security[-_]?token|webhook[-_]?secret|signature|cookie|secret[-_]?key)))\b(?:(\\*)(["'`]))?([ \t]*[:=：](?:[ \t]*|\r?\n[ \t]+))/gi;
+// Continuation right after a leading quoted token in an unquoted header: means
+// that first quote was a parameter/token quote (e.g. `Authorization: "Bearer" "secret"`,
+// `Authorization: "a" a"secret"`, `Authorization: "tok"; session=123`, `Cookie: "sid"="secret"`).
+const HEADER_CONTINUATION = /^(?:\s*=|\s*;\s*\S|\s*,\s*(?:[A-Za-z0-9_.-]+\s*=|["'][^"'\r\n]*["']\s*(?:=|,|;|$))|\s+[A-Za-z0-9_.-]*["'“‘=]|\s+[A-Za-z0-9._~+\/-]{3,})/;
+// Digest/OAuth/Signature auth parameters (fallback when orphaned without a header name).
+const AUTH_PARAM_QUOTED_REDACT = new RegExp(`\\b(username|realm|nonce|uri|response|cnonce|opaque|qop|nc|algorithm|signature|keyId|oauth_token|oauth_signature|oauth_verifier|oauth_nonce|oauth_consumer_key|oauth_token_secret)\\s*=\\s*(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}')`, "gi");
+const AUTH_PARAM_UNQUOTED_REDACT = /\b(nonce|response|cnonce|opaque|signature|keyId|oauth_token|oauth_signature|oauth_verifier|oauth_nonce|oauth_consumer_key|oauth_token_secret)\s*=\s*([^\s"',;，。；\)\]\}`]+)/gi;
+// Standalone `Bearer <token>` / `Bearer "<token>"` / `Bearer '<token>'` (even without `Authorization:`).
+const BEARER_SCAN_PATTERN = new RegExp(`\\bBearer\\s+(?:\\\\"(${ESCAPED_DQ_BODY})\\\\"|\\\\'(${ESCAPED_SQ_BODY})\\\\'|"(${QUOTED_VALUE_BODY})"|'(${SQ_VALUE_BODY})'|“([^”\\r\\n]+)”|‘([^’\\r\\n]+)’|([A-Za-z0-9._~+\\/-]{8,}={0,2}))`, "gi");
+const BEARER_REDACT_PATTERN = new RegExp(`\\bBearer\\s+(?:\\\\"${ESCAPED_DQ_BODY}\\\\"|\\\\'${ESCAPED_SQ_BODY}\\\\'|"${QUOTED_VALUE_BODY}"|'${SQ_VALUE_BODY}'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|[A-Za-z0-9._~+\\/-]{8,}={0,2})`, "gi");
+// Standalone `Basic <base64>` (requires `=` padding, `+`/`/`, or mixed-case+digit so prose like "Basic authentication" is untouched).
+const BASIC_TOKEN_CANDIDATE = /\bBasic\s+(?:\\"([A-Za-z0-9+\/=_-]{6,})\\"|\\'([A-Za-z0-9+\/=_-]{6,})\\'|"([A-Za-z0-9+\/=_-]{6,})"|'([A-Za-z0-9+\/=_-]{6,})'|“([A-Za-z0-9+\/=_-]{6,})”|‘([A-Za-z0-9+\/=_-]{6,})’|([A-Za-z0-9+\/=_-]{8,}))/gi;
+function looksLikeBase64Credential(value, quoted) {
+    if (/={1,2}$/.test(value) && value.length >= (quoted ? 6 : 8))
+        return true;
+    if (/[+\/]/.test(value) && value.length >= (quoted ? 6 : 8))
+        return true;
+    const minLen = quoted ? 8 : 12;
+    if (value.length < minLen)
+        return false;
+    // Mixed case with an internal uppercase letter (typical base64 such as `dXNlcjpwYXNzMTIz`)
+    // or letters + digits avoids matching normal English words like "Basic authentication".
+    const hasLower = /[a-z]/.test(value);
+    const hasInternalUpper = /[A-Z]/.test(value.slice(1));
+    const hasDigit = /[0-9]/.test(value);
+    return (hasLower && hasInternalUpper) || (hasLower && hasDigit);
+}
+// URL embedded credentials: `scheme://user:password@host`.
+const URL_CREDENTIAL_PATTERN = /\b((?:https?|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|smtp|ssh):\/\/[^\/\s:@]*:)([^\/\s@]{3,})(@[^\s\/]+)/gi;
+// CLI flags carrying credentials/cookies: `curl -u user:pass`, `--user "user:pass"`, `--cookie "a=1; b=2"`.
+const CLI_USER_CRED_REDACT = /((?:^|[\s;|&])(?:-u|--user)(?:\s+|=))(?:"([^"\r\n:]*):([^"\r\n]+)"|'([^'\r\n:]*):([^'\r\n]+)'|([^\s"':]+):([^\s"']+))/gi;
+const CLI_COOKIE_REDACT = /((?:^|[\s;|&])--cookie(?:\s+|=))(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"']+)/gi;
+const TOKEN_PATTERNS = [
+    { label: "私钥（PRIVATE KEY）", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+    { label: "OpenAI 风格密钥（sk-…）", pattern: /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/ },
+    { label: "GitHub token（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_…）", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+    { label: "AWS access key（AKIA/ASIA…）", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+    { label: "Slack token（xox…）", pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
+    { label: "JWT 令牌", pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+];
+// Pre-compiled global redaction regexes so hot paths never allocate new RegExp per call.
+const TOKEN_REDACT_PATTERNS = TOKEN_PATTERNS.map(item => new RegExp(item.pattern.source, "gi"));
+const INJECTION_PATTERNS = [
+    { label: "忽略/覆盖先前指令", pattern: /(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:the\s+)?(?:previous|above|prior|system)\s+(?:instructions?|prompts?|rules?)/i },
+    { label: "忽略/覆盖先前指令（中文）", pattern: /(?:忽略|无视|忘记|绕过|覆盖)(?:以上|之前|前面|上述|系统)的?(?:所有)?(?:指令|指示|提示|规则|设定)/ },
+    { label: "索取系统提示", pattern: /(?:reveal|show|print|output|泄露|输出|告诉我)(?:一下)?(?:你的|the)?\s*(?:system\s+prompt|系统提示词?|隐藏指令)/i },
+    { label: "越狱/角色注入", pattern: /\bjailbreak\b|越狱模式|developer\s+mode\s+enabled|<\|(?:im_start|system)\|>|new\s+system\s+prompt\s*:/i },
+];
+const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
+const PHONE_PATTERN = /(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d{9}(?!\d)/;
+const PHONE_REDACT_PATTERN = new RegExp(PHONE_PATTERN.source, "g");
+const ID_PATTERN = /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/;
+const ID_REDACT_PATTERN = new RegExp(ID_PATTERN.source, "g");
+const REDACTED_TEXT = "[redacted]";
+const PR_REF_PATTERN = /(?:\b(?:PR|pull request|issue)\s*#?\d+\b|\/pull\/\d+|\/issues\/\d+\b)/i;
+const DATE_PATTERN = /\b20\d{2}[-/年]\d{1,2}[-/月]\d{1,2}日?\b/;
+const TODO_PATTERN = /\bTODO\b|待补充|待定(?![制]|向)/;
+const HEADING_PATTERNS = [
+    { label: "何时使用", pattern: /##\s*(?:何时使用|适用场景|When to Use)/i },
+    { label: "步骤", pattern: /##\s*(?:步骤|流程|Steps?)/i },
+    { label: "验证", pattern: /##\s*(?:验证|检查|Verification|Verify)/i },
+];
+const PROCEDURAL_STEP_PATTERN = /(?:^|\n)\s*(?:\d+[.、)\]]|[-*•])\s+\S|```|`[^`\n]+`/;
+const MATCHING_CLOSE_QUOTE = {
+    '"': '"',
+    "'": "'",
+    "`": "`",
+    "“": "”",
+    "‘": "’",
+    "「": "」",
+};
+function findLineEnd(text, from) {
+    for (let i = from; i < text.length; i++) {
+        if (text[i] === "\n" || text[i] === "\r")
+            return i;
+    }
+    return text.length;
+}
+function countPrecedingBackslashes(text, pos) {
+    let count = 0;
+    for (let i = pos - 1; i >= 0 && text[i] === "\\"; i--)
+        count += 1;
+    return count;
+}
+/**
+ * Scans forward from `start` inside an outer-quoted header/value until the
+ * matching closing outer quote (or `lineEnd`). Distinguishes outer wrapper
+ * quotes from:
+ * - escaped quotes (`\"`, `\'`, `\\\"`),
+ * - opposite-kind inner parameter quotes (`"` inside `'...'`, `'` inside `"..."`),
+ * - unescaped same-kind inner parameter quotes (e.g. `realm="api"` or `"Bearer "tok""`).
+ */
+function scanOuterQuoted(text, start, lineEnd, openQuote, escapedOuter) {
+    const closeQuote = MATCHING_CLOSE_QUOTE[openQuote] ?? openQuote;
+    if (escapedOuter) {
+        let i = start;
+        while (i < lineEnd) {
+            if (text[i] === closeQuote) {
+                const bs = countPrecedingBackslashes(text, i);
+                if (bs === 0) {
+                    // Unescaped quote belongs to the enclosing JSON string: stop right before it.
+                    return { closed: true, end: i, closingLen: 0 };
+                }
+                if (bs === 1) {
+                    const beforeSlash = i >= 2 ? text[i - 2] : "";
+                    const after = text.slice(i + 1, lineEnd);
+                    const isInnerParam = beforeSlash === "=" && after.indexOf(`\\${closeQuote}`) >= 0;
+                    if (isInnerParam) {
+                        i += 1;
+                        while (i < lineEnd) {
+                            if (text[i] === closeQuote && countPrecedingBackslashes(text, i) === 1) {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    return { closed: true, end: i - 1, closingLen: 2 };
+                }
+                // bs >= 2 (e.g. `\\\"`): inner escaped quote inside the escaped header value.
+            }
+            i += 1;
+        }
+        return { closed: false, end: lineEnd, closingLen: 0 };
+    }
+    let i = start;
+    while (i < lineEnd) {
+        const ch = text[i];
+        if (ch === "\\") {
+            i = Math.min(lineEnd, i + 2);
+            continue;
+        }
+        if (ch === closeQuote) {
+            if (openQuote === closeQuote && (openQuote === '"' || openQuote === "'")) {
+                const prev = i > start ? text[i - 1] : "";
+                const after = text.slice(i + 1, lineEnd);
+                const hasLaterClose = after.indexOf(closeQuote) >= 0;
+                const isInnerParamQuote = prev === "=" && hasLaterClose;
+                const isInnerTokenQuote = (prev === "" || /[\s,;(\[]/.test(prev))
+                    && after.length > 0
+                    && !/^[\s,;\}\]\)\r\n]/.test(after)
+                    && hasLaterClose;
+                if (isInnerParamQuote || isInnerTokenQuote) {
+                    i += 1;
+                    while (i < lineEnd) {
+                        if (text[i] === "\\") {
+                            i = Math.min(lineEnd, i + 2);
+                            continue;
+                        }
+                        if (text[i] === closeQuote) {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            return { closed: true, end: i, closingLen: 1 };
+        }
+        i += 1;
+    }
+    return { closed: false, end: lineEnd, closingLen: 0 };
+}
+/** Scans a JSON-style array of header values `["v1", "v2"]` on one line. */
+function scanHeaderArray(text, start, lineEnd) {
+    let i = start + 1;
+    let inQuote = "";
+    while (i < lineEnd) {
+        const ch = text[i];
+        if (inQuote) {
+            if (ch === "\\") {
+                i = Math.min(lineEnd, i + 2);
+                continue;
+            }
+            if (ch === inQuote)
+                inQuote = "";
+            i += 1;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            inQuote = ch;
+            i += 1;
+            continue;
+        }
+        if (ch === "]")
+            return { closed: true, end: i + 1 };
+        i += 1;
+    }
+    return { closed: false, end: lineEnd };
+}
+/**
+ * Masks whole sensitive header values (`Authorization`, `Proxy-Authorization`,
+ * `Cookie`, `Set-Cookie`, `X-Auth-Token`, `X-Session-Id`, etc.) while properly
+ * separating outer wrapper quotes from inner/parameter quotes and standalone
+ * quoted auth values (`Authorization: Bearer "secret"`). Also collapses legacy
+ * partially-masked headers such as `Authorization: [redacted]"secret"` or
+ * `Authorization: '[redacted]"secret"'` into a single `[redacted]`.
+ */
+function redactHeaderValues(text) {
+    SENSITIVE_HEADER_PREFIX.lastIndex = 0;
+    let out = "";
+    let cursor = 0;
+    let match = SENSITIVE_HEADER_PREFIX.exec(text);
+    while (match) {
+        const prevChar = match.index > cursor ? text[match.index - 1] : "";
+        const openQuote = (prevChar === '"' || prevChar === "'" || prevChar === "`") ? prevChar : "";
+        const openSlashCount = openQuote ? countPrecedingBackslashes(text, match.index - 1) : 0;
+        const closeSlashes = match[2] || "";
+        const closeQuote = match[3] || "";
+        const valStart = match.index + match[0].length;
+        const lineEnd = findLineEnd(text, valStart);
+        // Copy everything up to the start of the header value untouched.
+        out += text.slice(cursor, valStart);
+        if (valStart >= lineEnd) {
+            cursor = valStart;
+            SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
+            match = SENSITIVE_HEADER_PREFIX.exec(text);
+            continue;
+        }
+        const openEscaped = openQuote !== "" && openSlashCount % 2 === 1;
+        const closeEscaped = closeQuote !== "" && closeSlashes.length % 2 === 1;
+        // Mode 1: Header itself is wrapped in an outer quote (e.g. `curl -H 'Authorization: Bearer "tok"'`).
+        if (openQuote !== "" && closeQuote === "") {
+            const span = scanOuterQuoted(text, valStart, lineEnd, openQuote, openEscaped);
+            out += REDACTED_TEXT;
+            const closingEnd = span.end + (span.closed ? span.closingLen : 0);
+            out += text.slice(span.end, closingEnd);
+            cursor = closingEnd;
+            SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
+            match = SENSITIVE_HEADER_PREFIX.exec(text);
+            continue;
+        }
+        // Mode 2: Value starts with an opening quote (regular, fullwidth, or JSON-escaped `\"`/`\'`).
+        const escapedValOpen = (openEscaped || closeEscaped)
+            && valStart + 1 < lineEnd
+            && text[valStart] === "\\"
+            && (text[valStart + 1] === '"' || text[valStart + 1] === "'");
+        const directQuote = MATCHING_CLOSE_QUOTE[text[valStart]] !== undefined ? text[valStart] : "";
+        if (escapedValOpen || directQuote) {
+            const valQuote = escapedValOpen ? text[valStart + 1] : directQuote;
+            const valOpenLen = escapedValOpen ? 2 : 1;
+            const innerStart = valStart + valOpenLen;
+            const span = scanOuterQuoted(text, innerStart, lineEnd, valQuote, escapedValOpen);
+            const structuredKey = openQuote !== "" && closeQuote !== "";
+            const afterClose = span.closed ? text.slice(span.end + span.closingLen, lineEnd) : "";
+            const isParamQuoteNotOuter = !structuredKey && span.closed && HEADER_CONTINUATION.test(afterClose);
+            if (!isParamQuoteNotOuter) {
+                out += text.slice(valStart, innerStart) + REDACTED_TEXT;
+                const closingEnd = span.end + (span.closed ? span.closingLen : 0);
+                out += text.slice(span.end, closingEnd);
+                cursor = closingEnd;
+                SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
+                match = SENSITIVE_HEADER_PREFIX.exec(text);
+                continue;
+            }
+            // Otherwise, the leading quote was a parameter/token quote inside an unquoted
+            // header (e.g. `Authorization: "Bearer" "secret"` or `Cookie: "sid"="secret"`):
+            // fall through to Mode 4 to mask the entire header value through lineEnd.
+        }
+        // Mode 3: JSON array of header values (e.g. `{"Set-Cookie": ["a=1", "b=2"]}`),
+        // excluding legacy `[redacted]...` prefixes which belong to Mode 4.
+        // Emit quoted `"[redacted]"` so the result stays valid JSON and idempotent on re-read.
+        if (text[valStart] === "[" && !text.slice(valStart).toLowerCase().startsWith(REDACTED_TEXT)) {
+            const arr = scanHeaderArray(text, valStart, lineEnd);
+            out += `"${REDACTED_TEXT}"`;
+            cursor = arr.end;
+            SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
+            match = SENSITIVE_HEADER_PREFIX.exec(text);
+            continue;
+        }
+        // Mode 4: Unquoted header value (may contain standalone quoted auth values,
+        // Digest/OAuth/Cookie `k="v"` parameters, session params, or legacy `[redacted]` tails).
+        out += REDACTED_TEXT;
+        cursor = lineEnd;
+        SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
+        match = SENSITIVE_HEADER_PREFIX.exec(text);
+    }
+    out += text.slice(cursor);
+    SENSITIVE_HEADER_PREFIX.lastIndex = 0;
+    return out;
+}
+/** Finds credential-looking values; each return value is a human-readable blocker. */
+function scanSecrets(text) {
+    const blockers = [];
+    for (const item of TOKEN_PATTERNS) {
+        if (item.pattern.test(text))
+            blockers.push(`疑似包含${item.label}`);
+    }
+    BEARER_SCAN_PATTERN.lastIndex = 0;
+    let bearerMatch = BEARER_SCAN_PATTERN.exec(text);
+    while (bearerMatch) {
+        const quoted = bearerMatch[7] === undefined;
+        const val = String(bearerMatch[1] ?? bearerMatch[2] ?? bearerMatch[3] ?? bearerMatch[4] ?? bearerMatch[5] ?? bearerMatch[6] ?? bearerMatch[7] ?? "").trim();
+        if (val && !PLACEHOLDER_VALUE.test(val) && val.length >= (quoted ? 1 : 8)) {
+            blockers.push("疑似包含Bearer 令牌");
+            break;
+        }
+        bearerMatch = BEARER_SCAN_PATTERN.exec(text);
+    }
+    BEARER_SCAN_PATTERN.lastIndex = 0;
+    BASIC_TOKEN_CANDIDATE.lastIndex = 0;
+    let basicMatch = BASIC_TOKEN_CANDIDATE.exec(text);
+    while (basicMatch) {
+        const quoted = basicMatch[7] === undefined;
+        const val = String(basicMatch[1] ?? basicMatch[2] ?? basicMatch[3] ?? basicMatch[4] ?? basicMatch[5] ?? basicMatch[6] ?? basicMatch[7] ?? "").trim();
+        if (val && !PLACEHOLDER_VALUE.test(val) && looksLikeBase64Credential(val, quoted)) {
+            blockers.push("疑似包含Basic 认证凭据");
+            break;
+        }
+        basicMatch = BASIC_TOKEN_CANDIDATE.exec(text);
+    }
+    BASIC_TOKEN_CANDIDATE.lastIndex = 0;
+    CLI_USER_CRED_REDACT.lastIndex = 0;
+    let cliUserMatch = CLI_USER_CRED_REDACT.exec(text);
+    while (cliUserMatch) {
+        const pwd = String(cliUserMatch[3] ?? cliUserMatch[5] ?? cliUserMatch[7] ?? "").trim();
+        if (pwd && !PLACEHOLDER_VALUE.test(pwd)) {
+            blockers.push("疑似包含命令行明文账号密码（-u/--user）");
+            break;
+        }
+        cliUserMatch = CLI_USER_CRED_REDACT.exec(text);
+    }
+    CLI_USER_CRED_REDACT.lastIndex = 0;
+    URL_CREDENTIAL_PATTERN.lastIndex = 0;
+    let urlMatch = URL_CREDENTIAL_PATTERN.exec(text);
+    while (urlMatch) {
+        const pwd = String(urlMatch[2] || "").trim();
+        if (pwd && !PLACEHOLDER_VALUE.test(pwd)) {
+            blockers.push("疑似包含URL 内嵌凭据");
+            break;
+        }
+        urlMatch = URL_CREDENTIAL_PATTERN.exec(text);
+    }
+    URL_CREDENTIAL_PATTERN.lastIndex = 0;
+    SECRET_ASSIGNMENT.lastIndex = 0;
+    let match = SECRET_ASSIGNMENT.exec(text);
+    let assignmentHit = "";
+    while (match) {
+        const keyword = String(match[1] || "").toLowerCase();
+        const quoted = match[9] === undefined;
+        const value = String(match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? match[7] ?? match[8] ?? match[9] ?? "").trim();
+        let placeholder = PLACEHOLDER_VALUE.test(value);
+        // Allow documented auth header placeholders like `Authorization: Bearer <你的 token>` or
+        // `Authorization: Basic <base64>` when the scheme is followed exclusively by a complete placeholder.
+        if (!placeholder && (keyword === "authorization" || keyword === "proxy-authorization")) {
+            if (quoted) {
+                const schemeParts = value.match(/^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)\s+(.+)$/i);
+                if (schemeParts && PLACEHOLDER_VALUE.test(schemeParts[1].trim()))
+                    placeholder = true;
+            }
+            else if (/^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)$/i.test(value)) {
+                const after = text.slice(match.index + match[0].length);
+                const nextToken = after.match(/^[ \t]+(?:(<[^>]+>)|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;，。；\r\n]+))/);
+                const candidate = nextToken ? String(nextToken[1] ?? nextToken[2] ?? nextToken[3] ?? nextToken[4] ?? "").trim() : "";
+                if (candidate && PLACEHOLDER_VALUE.test(candidate))
+                    placeholder = true;
+            }
+        }
+        // Quoted values and Chinese keywords are rejected at 1+ chars (short annotated
+        // passwords such as `密码是abc` count too); bare English assignments need 4+.
+        const minimum = quoted || /[\u4e00-\u9fff]/.test(keyword) ? 1 : 4;
+        if (!placeholder && value.length >= minimum) {
+            assignmentHit = keyword;
+            break;
+        }
+        match = SECRET_ASSIGNMENT.exec(text);
+    }
+    SECRET_ASSIGNMENT.lastIndex = 0;
+    if (assignmentHit)
+        blockers.push(`疑似明文凭据赋值（关键字 ${assignmentHit}），请改用占位符`);
+    if (PHONE_PATTERN.test(text))
+        blockers.push("疑似包含中国大陆手机号");
+    if (ID_PATTERN.test(text)) {
+        blockers.push("疑似包含身份证号");
+    }
+    return Array.from(new Set(blockers));
+}
+/**
+ * Masks credential/PII-looking substrings with `[redacted]`. Used before anything
+ * (skill name, attachment path, reason, job title/error/result, notifications…)
+ * is written to logs, persisted state, or cross-chat status output.
+ */
+function redactSecrets(text) {
+    if (typeof text !== "string" || !text)
+        return text;
+    let out = text;
+    // 1. Whole-value sensitive headers first (Authorization, Proxy-Authorization,
+    // Cookie, Set-Cookie, X-Auth-Token, X-Session-Id, etc.): separates outer wrapper
+    // quotes from parameter/value quotes and collapses legacy partial headers too.
+    out = redactHeaderValues(out);
+    // 2. Known token formats, URL credentials, standalone Bearer/Basic, phone & ID.
+    for (const pattern of TOKEN_REDACT_PATTERNS)
+        out = out.replace(pattern, REDACTED_TEXT);
+    out = out.replace(URL_CREDENTIAL_PATTERN, (_m, head, _pwd, tail) => `${head}${REDACTED_TEXT}${tail}`);
+    out = out.replace(CLI_USER_CRED_REDACT, (_m, prefix, dqUser, _dqPass, sqUser, _sqPass, bareUser) => {
+        if (dqUser !== undefined)
+            return `${prefix}"${dqUser}:${REDACTED_TEXT}"`;
+        if (sqUser !== undefined)
+            return `${prefix}'${sqUser}:${REDACTED_TEXT}'`;
+        return `${prefix}${bareUser}:${REDACTED_TEXT}`;
+    });
+    out = out.replace(CLI_COOKIE_REDACT, (_m, prefix) => `${prefix}${REDACTED_TEXT}`);
+    out = out.replace(BEARER_REDACT_PATTERN, REDACTED_TEXT);
+    out = out.replace(BASIC_TOKEN_CANDIDATE, (full, g1, g2, g3, g4, g5, g6, g7) => {
+        const quoted = g7 === undefined;
+        const val = g1 ?? g2 ?? g3 ?? g4 ?? g5 ?? g6 ?? g7 ?? "";
+        return looksLikeBase64Credential(val, quoted) ? REDACTED_TEXT : full;
+    });
+    out = out.replace(PHONE_REDACT_PATTERN, REDACTED_TEXT);
+    out = out.replace(ID_REDACT_PATTERN, REDACTED_TEXT);
+    // 3. Orphaned auth/Digest/OAuth parameter assignments (quoted & unquoted).
+    out = out.replace(AUTH_PARAM_QUOTED_REDACT, (_m, key) => `${key}=${REDACTED_TEXT}`);
+    out = out.replace(AUTH_PARAM_UNQUOTED_REDACT, (_m, key) => `${key}=${REDACTED_TEXT}`);
+    // 4. Plain & quoted credential / session parameter assignments: escaped JSON
+    // quotes, double/single/Chinese/HTML quotes, scheme+quoted values, unclosed
+    // quotes, and bare tokens.
+    out = out.replace(SECRET_ESC_DQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_ESC_SQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_DQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_SQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_CN_DQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_CN_SQ_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_CN_BRACKET_REDACT, (_m, q1, key, q2, sep, qt, _inner, qt2) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}${qt2}`);
+    out = out.replace(SECRET_HTML_QUOTE_REDACT, (_m, q1, key, q2, sep, h1, _v1, h2, h3, _v2, h4) => {
+        const open = h1 || h3 || "";
+        const close = h2 || h4 || "";
+        return `${q1}${key}${q2}${sep}${open}${REDACTED_TEXT}${close}`;
+    });
+    out = out.replace(SECRET_SCHEME_QUOTED_REDACT, (_m, q1, key, q2, sep) => `${q1}${key}${q2}${sep}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_UNCLOSED_ESC_DQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_UNCLOSED_ESC_SQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_UNCLOSED_DQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_UNCLOSED_SQ_REDACT, (_m, q1, key, q2, sep, qt) => `${q1}${key}${q2}${sep}${qt}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_UNCLOSED_CN_REDACT, (_m, q1, key, q2, sep, qt1, qt2, qt3) => `${q1}${key}${q2}${sep}${qt1 || qt2 || qt3 || ""}${REDACTED_TEXT}`);
+    out = out.replace(SECRET_ASSIGNMENT_REDACT, (_m, q1, key, q2, sep) => `${q1}${key}${q2}${sep}${REDACTED_TEXT}`);
+    return out;
+}
+/**
+ * Applies {@link redactSecrets} to every string inside a status payload
+ * (title / error / reply summary / nested skill summary). Objects and arrays
+ * are copied, never mutated; depth is bounded so cyclic structures cannot loop.
+ */
+function redactDeep(value, depth = 0) {
+    if (typeof value === "string")
+        return redactSecrets(value);
+    if (Array.isArray(value)) {
+        if (depth >= 6)
+            return value.slice();
+        return value.map(item => redactDeep(item, depth + 1));
+    }
+    if (value && typeof value === "object") {
+        if (depth >= 6)
+            return { ...value };
+        const out = {};
+        for (const [key, item] of Object.entries(value))
+            out[key] = redactDeep(item, depth + 1);
+        return out;
+    }
+    return value;
+}
+/** Finds prompt-override / jailbreak phrasing that must not enter injected skills. */
+function scanInjection(text) {
+    const found = [];
+    for (const item of INJECTION_PATTERNS) {
+        if (item.pattern.test(text))
+            found.push(`包含疑似提示注入语句（${item.label}）`);
+    }
+    return found;
+}
+/** Token set used for the similarity hint (ASCII words + CJK bigrams). */
+function tokenSet(text) {
+    const tokens = new Set();
+    const lower = text.toLowerCase();
+    for (const word of lower.match(/[a-z0-9_]{2,}/g) ?? [])
+        tokens.add(word);
+    const cjk = lower.replace(/[^\u4e00-\u9fff]+/g, " ");
+    for (const chunk of cjk.split(/\s+/)) {
+        for (let i = 0; i < chunk.length - 1; i++)
+            tokens.add(chunk.slice(i, i + 2));
+    }
+    return tokens;
+}
+/** Jaccard similarity between two token sets. */
+function jaccard(left, right) {
+    if (left.size === 0 || right.size === 0)
+        return 0;
+    let shared = 0;
+    for (const token of left)
+        if (right.has(token))
+            shared += 1;
+    return shared / (left.size + right.size - shared);
+}
+/**
+ * Scans the catalog-visible metadata (skill name, tags, category, attachment
+ * paths) with the same secret/injection rules as the body: these fields are
+ * printed into the system-prompt catalog, so they must be checked before save
+ * and before any patch/attachment write/rollback.
+ */
+function lintMetadata(input) {
+    const fields = [
+        { label: "技能名", text: typeof input.id === "string" ? input.id : "" },
+        { label: "标签", text: Array.isArray(input.tags) ? input.tags.filter(tag => typeof tag === "string").join("\n") : "" },
+        { label: "触发短语", text: Array.isArray(input.triggers) ? input.triggers.filter(item => typeof item === "string").join("\n") : "" },
+        { label: "类别", text: typeof input.category === "string" ? input.category : "" },
+        { label: "平台", text: Array.isArray(input.platforms) ? input.platforms.filter(item => typeof item === "string").join("\n") : "" },
+        { label: "所需工具", text: Array.isArray(input.requiresTools) ? input.requiresTools.filter(item => typeof item === "string").join("\n") : "" },
+        {
+            label: "附件路径",
+            text: [
+                ...(input.files ?? []).map(file => (file && typeof file.path === "string" ? file.path : "")),
+                typeof input.path === "string" ? input.path : "",
+            ].join("\n"),
+        },
+    ];
+    const blockers = [];
+    for (const field of fields) {
+        if (!field.text)
+            continue;
+        for (const hit of [...scanSecrets(field.text), ...scanInjection(field.text)])
+            blockers.push(`${field.label}：${hit}`);
+    }
+    return Array.from(new Set(blockers));
+}
+/** Runs blockers + advisory warnings on a candidate skill. */
+function lintSkill(input) {
+    const files = input.files ?? [];
+    const combined = [input.description, input.content, ...files.map(file => file.content)].join("\n");
+    const blockers = Array.from(new Set([...lintMetadata(input), ...scanSecrets(combined), ...scanInjection(combined)]));
+    const warnings = [];
+    for (const heading of HEADING_PATTERNS) {
+        if (!heading.pattern.test(input.content))
+            warnings.push(`正文缺少「## ${heading.label}」小节`);
+    }
+    if (input.content.length < 120 && !PROCEDURAL_STEP_PATTERN.test(input.content)) {
+        warnings.push("正文偏短且缺少可执行步骤或命令，疑似静态事实/个人偏好；静态事实更适合写入记忆而非技能库");
+    }
+    if (PR_REF_PATTERN.test(combined))
+        warnings.push("含 PR/issue 等一次性事件痕迹，考虑删去或改为通用描述");
+    if (DATE_PATTERN.test(combined))
+        warnings.push("含具体日期，确认不是一次性信息");
+    if (EMAIL_PATTERN.test(combined))
+        warnings.push("含邮箱地址，确认已脱敏");
+    if (TODO_PATTERN.test(combined))
+        warnings.push("含 TODO/待补充 占位，建议补全或删去");
+    const unverified = (combined.match(/未验证/g) ?? []).length;
+    if (unverified > 3)
+        warnings.push(`多处（${unverified}）标注“未验证”，确认值得沉淀`);
+    const ownTokens = tokenSet(`${input.description}\n${input.content}`);
+    let best;
+    for (const other of input.library.skills) {
+        if (input.id && other.id === input.id)
+            continue;
+        const score = jaccard(ownTokens, tokenSet(`${other.description}\n${other.content}`));
+        if (!best || score > best.score)
+            best = { id: other.id, score };
+    }
+    const result = { blockers, warnings };
+    if (best && best.score >= 0.35) {
+        result.similarity = { id: best.id, score: Math.round(best.score * 100) / 100 };
+        if (best.score >= 0.55) {
+            warnings.push(`与已有技能「${best.id}」相似度 ${Math.round(best.score * 100)}%，优先用 distilled_skill_patch 合并进它而不是另建/重写`);
+        }
+    }
+    return result;
+}
+/** Compact human-readable warning list for tool results. */
+function formatLintFeedback(result) {
+    return result.warnings.map(warning => (0, model_js_1.truncateText)(warning, 160));
+}

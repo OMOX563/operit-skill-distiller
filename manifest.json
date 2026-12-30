@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "toolpkg_id": "com.operit2.skill_distiller",
+  "version": "1.1.0",
+  "api_version": "2.0.1",
+  "author": "wadf3",
+  "main": "dist/main.js",
+  "display_name": {
+    "zh": "经验沉淀器",
+    "en": "Skill Distiller"
+  },
+  "description": {
+    "zh": "仿 Hermes 记忆沉淀与用中进化机制：对话复杂任务、错误恢复或同类模式重复出现后，自动派子代理复盘，支持单次沉淀多个独立 Skill 并回流修正用过的技能。依赖官方子代理插件（com.operit.subagents ≥ 0.1.7）。",
+    "en": "Hermes-style skill distillation and refine-on-use loop: after complex tasks, error-recovery turns, or repeated task patterns, spawns a review subagent to maintain or distill reusable skills. Requires com.operit.subagents ≥ 0.1.7."
+  },
+  "enabled_by_default": false,
+  "installation_scope": "space",
+  "requires": [
+    {
+      "id": "com.operit.subagents",
+      "min_version": "0.1.7"
+    }
+  ],
+  "subpackages": [
+    {
+      "id": "skill_distiller",
+      "entry": "dist/tools.js"
+    }
+  ]
+}

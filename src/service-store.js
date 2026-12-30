@@ -1,0 +1,274 @@
+"use strict";
+/**
+ * Device-local preference storage (`skill-distiller.preferences.json`):
+ * opens state & library, pre-scrubs legacy records before truncation so no
+ * old plaintext or partially-masked auth header survives, and persists changes
+ * idempotently.
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.open = open;
+exports.requireLibrary = requireLibrary;
+exports.persistIfChanged = persistIfChanged;
+exports.persistLibraryLocalOnly = persistLibraryLocalOnly;
+exports.persistLibraryIfChanged = persistLibraryIfChanged;
+exports.setJobError = setJobError;
+exports.syncLibraryFromSpace = syncLibraryFromSpace;
+const model_js_1 = require("./model.js");
+const lint_js_1 = require("./lint.js");
+const logger_js_1 = require("./logger.js");
+const runtime_js_1 = require("./service-runtime.js");
+const sync_js_1 = require("./service-sync.js");
+function scrubRawSavedState(saved) {
+    if (saved === null || typeof saved !== "object" || Array.isArray(saved))
+        return { value: saved, dirty: false };
+    const rawJobs = Array.isArray(saved.jobs) ? saved.jobs : null;
+    if (!rawJobs)
+        return { value: saved, dirty: false };
+    let dirty = false;
+    const jobs = rawJobs.map(item => {
+        if (item === null || typeof item !== "object" || Array.isArray(item))
+            return item;
+        const next = { ...item };
+        for (const field of ["title", "error", "result", "evidence"]) {
+            if (typeof next[field] === "string") {
+                const clean = (0, lint_js_1.redactSecrets)(next[field]);
+                if (clean !== next[field]) {
+                    next[field] = clean;
+                    dirty = true;
+                }
+            }
+        }
+        if (next.skill !== null && typeof next.skill === "object" && !Array.isArray(next.skill)) {
+            if (typeof next.skill.description === "string") {
+                const cleanDesc = (0, lint_js_1.redactSecrets)(next.skill.description);
+                if (cleanDesc !== next.skill.description) {
+                    next.skill = { ...next.skill, description: cleanDesc };
+                    dirty = true;
+                }
+            }
+        }
+        if (Array.isArray(next.skills)) {
+            let skillsDirty = false;
+            const scrubbedSkills = next.skills.map(entry => {
+                if (entry !== null && typeof entry === "object" && !Array.isArray(entry) && typeof entry.description === "string") {
+                    const cleanDesc = (0, lint_js_1.redactSecrets)(entry.description);
+                    if (cleanDesc !== entry.description) {
+                        skillsDirty = true;
+                        return { ...entry, description: cleanDesc };
+                    }
+                }
+                return entry;
+            });
+            if (skillsDirty) {
+                next.skills = scrubbedSkills;
+                dirty = true;
+            }
+        }
+        return next;
+    });
+    return { value: dirty ? { ...saved, jobs } : saved, dirty };
+}
+function scrubRawSavedLibrary(saved) {
+    if (saved === null || typeof saved !== "object" || Array.isArray(saved))
+        return { value: saved, dirty: false };
+    const rawSkills = Array.isArray(saved.skills) ? saved.skills : null;
+    if (!rawSkills)
+        return { value: saved, dirty: false };
+    let dirty = false;
+    const skills = rawSkills.map(item => {
+        if (item === null || typeof item !== "object" || Array.isArray(item))
+            return item;
+        if (typeof item.sourceTitle === "string" && item.sourceTitle) {
+            const clean = (0, lint_js_1.redactSecrets)(item.sourceTitle);
+            if (clean !== item.sourceTitle) {
+                dirty = true;
+                return { ...item, sourceTitle: clean };
+            }
+        }
+        return item;
+    });
+    return { value: dirty ? { ...saved, skills } : saved, dirty };
+}
+async function open() {
+    if (runtime_js_1.ctx.state)
+        return runtime_js_1.ctx.state;
+    runtime_js_1.ctx.store = await Tools.Storage.dataStore.open({
+        path: `${ToolPkg.getLocalDataDir()}/skill-distiller.preferences.json`,
+    });
+    const snapshot = await runtime_js_1.ctx.store.data();
+    const saved = snapshot.get("state");
+    const preScrub = scrubRawSavedState(saved);
+    const loadedState = saved === undefined ? (0, model_js_1.emptyState)() : (0, model_js_1.normalizeState)(preScrub.value);
+    const baselineStateJson = saved === undefined
+        ? null
+        : (preScrub.dirty ? JSON.stringify((0, model_js_1.normalizeState)(saved)) : JSON.stringify(loadedState));
+    const rawSavedStateJson = preScrub.dirty && saved !== undefined ? JSON.stringify(saved) : null;
+    runtime_js_1.ctx.state = loadedState;
+    const savedLibrary = snapshot.get("library");
+    const preScrubLib = scrubRawSavedLibrary(savedLibrary);
+    runtime_js_1.ctx.library = savedLibrary === undefined ? (0, model_js_1.emptyLibrary)() : (0, model_js_1.normalizeLibrary)(preScrubLib.value);
+    const baselineLibraryJson = savedLibrary === undefined
+        ? null
+        : (preScrubLib.dirty ? JSON.stringify((0, model_js_1.normalizeLibrary)(savedLibrary)) : JSON.stringify(runtime_js_1.ctx.library));
+    const rawSavedLibraryJson = preScrubLib.dirty && savedLibrary !== undefined ? JSON.stringify(savedLibrary) : null;
+    runtime_js_1.ctx.lastSpacePushedSig = null;
+    runtime_js_1.ctx.lastKnownSpaceSkillIds = null;
+    runtime_js_1.ctx.spaceOverflowDropped = [];
+    runtime_js_1.ctx.spaceTombstones = new Map();
+    if (Array.isArray(loadedState.pendingTombstones)) {
+        const cutoff = Date.now() - model_js_1.SPACE_TOMBSTONE_TTL_MS;
+        for (const item of loadedState.pendingTombstones) {
+            if (item && typeof item.id === "string" && typeof item.at === "number" && item.at >= cutoff)
+                runtime_js_1.ctx.spaceTombstones.set(item.id, item.at);
+        }
+    }
+    runtime_js_1.ctx.catalogLogged = false;
+    await (0, runtime_js_1.ensureDeviceContext)();
+    let postScrubDirty = false;
+    for (const job of loadedState.jobs) {
+        if (typeof job.title === "string") {
+            const cleanTitle = (0, model_js_1.sanitizeTitle)((0, lint_js_1.redactSecrets)(job.title));
+            if (cleanTitle !== job.title) {
+                job.title = cleanTitle;
+                postScrubDirty = true;
+            }
+        }
+        const boundedFields = [
+            ["error", model_js_1.MAX_ERROR_CHARS],
+            ["result", model_js_1.MAX_RESULT_CHARS],
+            ["evidence", model_js_1.MAX_EVIDENCE_CHARS],
+        ];
+        for (const [field, limit] of boundedFields) {
+            const raw = job[field];
+            if (typeof raw === "string") {
+                const clean = (0, model_js_1.truncateText)((0, lint_js_1.redactSecrets)(raw), limit);
+                if (clean !== raw) {
+                    job[field] = clean;
+                    postScrubDirty = true;
+                }
+            }
+        }
+        if (job.skill && typeof job.skill.description === "string") {
+            const cleanDesc = (0, lint_js_1.redactSecrets)(job.skill.description);
+            if (cleanDesc !== job.skill.description) {
+                job.skill = { ...job.skill, description: cleanDesc };
+                postScrubDirty = true;
+            }
+        }
+        if (Array.isArray(job.skills)) {
+            for (let index = 0; index < job.skills.length; index++) {
+                const entry = job.skills[index];
+                if (entry && typeof entry.description === "string") {
+                    const cleanDesc = (0, lint_js_1.redactSecrets)(entry.description);
+                    if (cleanDesc !== entry.description) {
+                        job.skills[index] = { ...entry, description: cleanDesc };
+                        postScrubDirty = true;
+                    }
+                }
+            }
+        }
+    }
+    let postScrubLibDirty = false;
+    for (const skill of runtime_js_1.ctx.library.skills) {
+        if (typeof skill.sourceTitle === "string" && skill.sourceTitle) {
+            const cleanSourceTitle = (0, model_js_1.sanitizeTitle)((0, lint_js_1.redactSecrets)(skill.sourceTitle));
+            if (cleanSourceTitle !== skill.sourceTitle) {
+                skill.sourceTitle = cleanSourceTitle;
+                postScrubLibDirty = true;
+            }
+        }
+    }
+    if (!loadedState.deviceId) {
+        loadedState.deviceId = (0, model_js_1.truncateText)(runtime_js_1.ctx.probedDeviceId || `device-${Math.random().toString(36).slice(2, 10)}`, 64);
+        postScrubDirty = true;
+    }
+    const finalStateJson = JSON.stringify(loadedState);
+    const stateDirty = postScrubDirty
+        || (baselineStateJson !== null && finalStateJson !== baselineStateJson)
+        || (preScrub.dirty && rawSavedStateJson !== null && rawSavedStateJson !== finalStateJson);
+    runtime_js_1.ctx.lastSavedJson = stateDirty ? null : finalStateJson;
+    const finalLibraryJson = JSON.stringify(runtime_js_1.ctx.library);
+    const libraryDirty = postScrubLibDirty
+        || (baselineLibraryJson !== null && finalLibraryJson !== baselineLibraryJson)
+        || (preScrubLib.dirty && rawSavedLibraryJson !== null && rawSavedLibraryJson !== finalLibraryJson);
+    runtime_js_1.ctx.lastSavedLibraryJson = libraryDirty ? null : finalLibraryJson;
+    (0, logger_js_1.logInfo)("store", "opened", {
+        jobs: loadedState.jobs.length,
+        ignoredChats: loadedState.ignoreChatIds.length,
+        librarySkills: runtime_js_1.ctx.library.skills.length,
+        platform: (0, runtime_js_1.getCurrentPlatform)(),
+    });
+    if (stateDirty)
+        await persistIfChanged();
+    if (libraryDirty) {
+        // Persist cleaned library locally first; never push to Space before runSpaceSync()
+        // reads the remote file and initializes the unexpected-delete guard.
+        const libJson = JSON.stringify(runtime_js_1.ctx.library);
+        await runtime_js_1.ctx.store.edit(preferences => {
+            preferences.set("library", runtime_js_1.ctx.library);
+        });
+        runtime_js_1.ctx.lastSavedLibraryJson = libJson;
+        runtime_js_1.ctx.catalogLogged = false;
+        (0, logger_js_1.logInfo)("store", "wrote", { key: "library", skills: runtime_js_1.ctx.library.skills.length, bytes: libJson.length });
+    }
+    await (0, sync_js_1.runSpaceSync)();
+    return loadedState;
+}
+function requireLibrary() {
+    if (!runtime_js_1.ctx.library)
+        throw new Error("skill distiller library is not open");
+    return runtime_js_1.ctx.library;
+}
+/** Writes state only when its serialized JSON changed. */
+async function persistIfChanged() {
+    if (!runtime_js_1.ctx.store || !runtime_js_1.ctx.state)
+        throw new Error("skill distiller state is not open");
+    const json = JSON.stringify(runtime_js_1.ctx.state);
+    if (json === runtime_js_1.ctx.lastSavedJson)
+        return;
+    await runtime_js_1.ctx.store.edit(preferences => {
+        preferences.set("state", runtime_js_1.ctx.state);
+    });
+    runtime_js_1.ctx.lastSavedJson = json;
+    (0, logger_js_1.logInfo)("store", "wrote", { key: "state", jobs: runtime_js_1.ctx.state.jobs.length, bytes: json.length });
+}
+/** Persists the library to device-local DataStore only (never touches Space; used for local usage stats). */
+async function persistLibraryLocalOnly() {
+    if (!runtime_js_1.ctx.store || !runtime_js_1.ctx.library)
+        throw new Error("skill distiller library is not open");
+    const json = JSON.stringify(runtime_js_1.ctx.library);
+    if (json === runtime_js_1.ctx.lastSavedLibraryJson)
+        return;
+    await runtime_js_1.ctx.store.edit(preferences => {
+        preferences.set("library", runtime_js_1.ctx.library);
+    });
+    runtime_js_1.ctx.lastSavedLibraryJson = json;
+    runtime_js_1.ctx.catalogLogged = false;
+    (0, logger_js_1.logInfo)("store", "wrote", { key: "library", skills: runtime_js_1.ctx.library.skills.length, bytes: json.length });
+}
+/** Persists the library locally (when changed) and mirrors content changes to the Space file. */
+async function persistLibraryIfChanged() {
+    await persistLibraryLocalOnly();
+    await (0, sync_js_1.pushSpaceIfChanged)();
+}
+/** Records a redacted failure reason only when its text changed. */
+function setJobError(job, message, now) {
+    const next = (0, model_js_1.truncateText)((0, lint_js_1.redactSecrets)(message), model_js_1.MAX_ERROR_CHARS);
+    if (job.error === next)
+        return;
+    job.error = next;
+    job.updatedAt = now;
+}
+const FOREGROUND_SYNC_MIN_GAP_MS = 3000;
+/** Manual/foreground sync trigger (also called by the app lifecycle hook). */
+function syncLibraryFromSpace() {
+    return (0, runtime_js_1.serial)(async () => {
+        const wasOpen = runtime_js_1.ctx.state !== null;
+        await open();
+        // open() already runs runSpaceSync() on cold start; avoid back-to-back double sync
+        // and ignore rapid foreground bursts (< 3s) to keep Space I/O quiet.
+        if (wasOpen && Date.now() - runtime_js_1.ctx.lastSpaceSyncAt >= FOREGROUND_SYNC_MIN_GAP_MS)
+            await (0, sync_js_1.runSpaceSync)();
+        return { ok: true, skills: requireLibrary().skills.length };
+    });
+}
