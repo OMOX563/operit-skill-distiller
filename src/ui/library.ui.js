@@ -177,7 +177,9 @@ function Screen(ctx) {
             }
             else {
                 const label = result.displayId || displayId || "目标技能";
-                await ctx.showToast(`已删除技能 ${label}`);
+                await ctx.showToast(result.preservedRemoteUnsafe
+                    ? `已删除本机副本「${label}」（同名共享隔离副本已保留，如需移除请在上方单独确认）`
+                    : `已删除技能 ${label}`);
                 if (detail && detail.id === id) {
                     setDetail(null);
                     setView("list");
@@ -205,9 +207,15 @@ function Screen(ctx) {
             }
             else {
                 const label = result.displayId || displayLabel || "隔离技能";
-                await ctx.showToast(result.replacedWithLocal
-                    ? `已用本机安全版本替换共享副本「${label}」`
-                    : `已从共享空间移除「${label}」`);
+                const spaceText = result.alreadyRemoved
+                    ? `共享副本「${label}」已被其他设备移除`
+                    : (result.replacedWithLocal
+                        ? `共享空间已用本机安全版本替换「${label}」`
+                        : `共享空间已移除「${label}」`);
+                const localText = result.localSaved === false
+                    ? `；但本机状态保存失败（${result.localError || "请刷新重试"}）`
+                    : "，本机状态已保存";
+                await ctx.showToast(`${spaceText}${localText}`);
             }
         }
         catch (error) {
@@ -237,7 +245,9 @@ function Screen(ctx) {
         if (skill.suspicious)
             metaParts.push("可疑：失败次数≥成功");
         if (skill.unsafe || (Array.isArray(unsafeIds) && unsafeIds.includes(skill.displayId || skill.id)))
-            metaParts.push("含凭据·仅本机");
+            metaParts.push("本机副本·含凭据已隔离");
+        if (Array.isArray(remoteUnsafeItems) && remoteUnsafeItems.some(item => item.id === (skill.displayId || skill.id)))
+            metaParts.push("另有同名共享隔离副本");
         return UI.Card({
             key: `sd-skill-${skill.id}`,
             containerColor: colors.surface,
@@ -342,14 +352,15 @@ function Screen(ctx) {
                     const hash = item.idHash;
                     const label = item.id || "[敏感技能名已遮盖]";
                     const areaText = Array.isArray(item.areas) && item.areas.length > 0 ? `（${item.areas.join("/")}）` : "";
+                    const splitHint = item.hasLocalCopy ? " · 与本机同名副本独立" : "";
                     const confirmingPurge = confirmPurgeHash === hash;
                     const itemBusy = busyId === hash;
                     warningChildren.push(UI.Row({ key: `sd-remote-unsafe-${hash}`, fillMaxWidth: true, verticalAlignment: "center", spacing: 8 }, [
                         UI.Text({
-                            text: `共享副本：${label}${areaText}`,
+                            text: `共享副本：${label}${areaText}${splitHint}`,
                             style: "labelSmall",
                             color: colors.onErrorContainer,
-                            maxLines: 1,
+                            maxLines: 2,
                             overflow: "ellipsis",
                             weight: 1,
                             weightFill: false,

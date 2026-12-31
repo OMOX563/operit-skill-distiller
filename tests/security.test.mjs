@@ -818,13 +818,27 @@ export const securityTests = [
         const stOld = await service.status();
         assert.ok(!JSON.stringify(stOld).includes("ghp_1234567890123456789012"));
 
-        // 4b. Confirm delete of sensitive skill ID -> hashed tombstone synced, NO raw name in Space or state!
+        // 4b. Deleting local copy of sensitive skill ID MUST preserve unconfirmed remote copy in Space!
+        // Both local and remote copies are surfaced separately in sync_status.
+        const stBeforeDel = await service.status();
+        const unsafeBeforeDel = stBeforeDel.spaceSync?.unsafeSkills || [];
+        assert.ok(unsafeBeforeDel.some(u => u.scope === "local" && u.idHash === model.tombstoneHashFor("ghp_1234567890123456789012")));
+        assert.ok(unsafeBeforeDel.some(u => u.scope === "remote" && u.remoteBlocked === true && u.idHash === model.tombstoneHashFor("ghp_1234567890123456789012")));
+
         const delRes = await service.libraryDelete("ghp_1234567890123456789012");
         assert.equal(delRes.ok, true);
-        assert.ok(!spaceFile.includes("ghp_1234567890123456789012"), "Deleted sensitive skill ID must NEVER appear in Space JSON");
-        assert.ok(!JSON.stringify(persistedOldDev.get("state")).includes("ghp_1234567890123456789012"), "Deleted sensitive skill ID must NEVER appear in pendingTombstones");
-        const spaceAfterDel = JSON.parse(spaceFile);
+        assert.equal(delRes.preservedRemoteUnsafe, true, "Deleting local skill MUST preserve unconfirmed same-name remote copy");
+        assert.ok(spaceFile.includes("ghp_1234567890123456789012"), "Unconfirmed remote copy must remain in Space until separately confirmed");
+
+        // 4c. Separately confirm purging the remote copy -> hashed tombstone synced, NO raw name in Space or state!
         const expectedHash = model.tombstoneHashFor("ghp_1234567890123456789012");
+        const purgeRes = await service.libraryPurgeRemoteUnsafe(expectedHash);
+        assert.equal(purgeRes.ok, true);
+        assert.equal(purgeRes.spaceSaved, true);
+        assert.equal(purgeRes.localSaved, true);
+        assert.ok(!spaceFile.includes("ghp_1234567890123456789012"), "Purged sensitive skill ID must NEVER appear in Space JSON");
+        assert.ok(!JSON.stringify(persistedOldDev.get("state")).includes("ghp_1234567890123456789012"), "Purged sensitive skill ID must NEVER appear in pendingTombstones");
+        const spaceAfterDel = JSON.parse(spaceFile);
         assert.ok(spaceAfterDel.deleted.some(d => d.idHash === expectedHash && !d.id));
 
         // Unconfirmed remote-only unsafe skill `remote_bad_array` is preserved in Space until user confirms purging it
@@ -1493,5 +1507,230 @@ export const securityTests = [
             const blockers = lint.scanSecrets(sample);
             assert.equal(blockers.length, 0, `All-placeholder Cookie should be allowed: ${sample}; got ${blockers}`);
         }
+    }],
+
+    ["SEC-20: Separate local/remote copy preservation on local delete, write-time conflict re-merge & split save status, Set-Cookie first-pair check, and multi short-flag curl -b parsing", async () => {
+        const model = require(path.join(root, "src/model.js"));
+        const pkg = "com.operit2.skill_distiller";
+        const uiMeta = {
+            callerContextKey: `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:iso2:0`,
+            currentRuntime: "main",
+            packageTarget: pkg,
+        };
+
+        // 1. Finding #1: Local unsafe + same-name remote unsafe are surfaced SEPARATELY; deleting local copy preserves unconfirmed shared copy!
+        const persisted = new Map();
+        persisted.set("state", { version: 1, deviceId: "dev-sec20", ignoreChatIds: [], jobs: [] });
+        persisted.set("library", {
+            version: 3,
+            skills: [
+                {
+                    id: "dual_copy_skill",
+                    description: "本机含凭据副本",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Authorization: Bearer local_secret_copy_111\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 2000,
+                    version: 1,
+                },
+                {
+                    id: "clean_peer_skill",
+                    description: "共享干净技能 v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+        let spaceFile = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-other",
+            deleted: [],
+            skills: [
+                {
+                    id: "dual_copy_skill",
+                    description: "共享含凭据副本",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Set-Cookie: path=shared_secret_copy_222; Path=/; HttpOnly\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 2,
+                },
+                {
+                    id: "clean_peer_skill",
+                    description: "共享干净技能 v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+        let failLocalStoreEdit = false;
+        let injectConflictOnRead = false;
+        let readCount = 0;
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "/space", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => {
+                            if (failLocalStoreEdit)
+                                throw new Error("local storage full");
+                            return fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) });
+                        },
+                    }),
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec20" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+            Files: {
+                exists: async p => ({ exists: p.endsWith("library.json") }),
+                read: async () => {
+                    readCount += 1;
+                    // Simulate another device writing concurrently right between runSpaceSync() read and pushSpaceIfChanged() conflict check!
+                    if (injectConflictOnRead) {
+                        injectConflictOnRead = false;
+                        const doc = JSON.parse(spaceFile);
+                        doc.updatedAt = 9500;
+                        doc.deviceId = "dev-concurrent";
+                        doc.skills = doc.skills.map(s => s.id === "clean_peer_skill"
+                            ? { ...s, description: "并发设备刚保存的 v2", version: 2, updatedAt: 9500 }
+                            : s);
+                        doc.skills.push({
+                            id: "concurrent_new_skill",
+                            description: "并发设备刚新增的技能",
+                            content: "## 何时使用\n并发\n## 步骤\n1. 保留\n## 验证\n通过",
+                            enabled: true,
+                            createdAt: 9500,
+                            updatedAt: 9500,
+                            version: 1,
+                        });
+                        spaceFile = JSON.stringify(doc);
+                    }
+                    return { content: spaceFile };
+                },
+                write: async (_p, content) => {
+                    spaceFile = content;
+                    return { ok: true };
+                },
+            },
+        };
+        service.resetForTests();
+
+        // Both local unsafe and remote unsafe copies of `dual_copy_skill` MUST appear separately in sync_status!
+        await service.handleToolRequest({ action: "library_list" }, uiMeta);
+        const stDual = await service.handleToolRequest({ action: "sync_status" }, uiMeta);
+        const dualEntries = (stDual.unsafeSkills || []).filter(u => u.id === "dual_copy_skill");
+        assert.equal(dualEntries.length, 2, "Same-name local and shared unsafe copies must be listed separately");
+        assert.ok(dualEntries.some(u => u.scope === "local" && !u.remoteBlocked));
+        const remoteDual = dualEntries.find(u => u.scope === "remote" && u.remoteBlocked === true);
+        assert.ok(remoteDual && remoteDual.hasLocalCopy === true);
+
+        // Confirm deleting ONLY the local copy -> local copy gone, unconfirmed shared copy MUST stay in Space & sync_status!
+        const localDel = await service.handleToolRequest({ action: "library_delete", id: "dual_copy_skill", confirmed: true }, uiMeta);
+        assert.equal(localDel.ok, true);
+        assert.equal(localDel.preservedRemoteUnsafe, true);
+        const listAfterLocalDel = await service.handleToolRequest({ action: "library_list" }, uiMeta);
+        assert.ok(!listAfterLocalDel.some(s => s.id === "dual_copy_skill"), "Local copy should be deleted");
+        assert.ok(spaceFile.includes("shared_secret_copy_222"), "Unconfirmed shared copy MUST NOT be deleted when deleting local copy");
+        const stAfterLocalDel = await service.handleToolRequest({ action: "sync_status" }, uiMeta);
+        const remainingRemote = (stAfterLocalDel.unsafeSkills || []).filter(u => u.id === "dual_copy_skill");
+        assert.equal(remainingRemote.length, 1);
+        assert.equal(remainingRemote[0].scope, "remote");
+        assert.equal(remainingRemote[0].hasLocalCopy, false);
+
+        // 2. Finding #2: Write-time shared version conflict triggers re-merge (preserving concurrent edits),
+        //    AND local store save failure after Space write succeeds reports spaceSaved=true, localSaved=false (never falsely claims Space failed!)
+        // Flip injectConflictOnRead ON right after runSpaceSync's first read:
+        const origRead = globalThis.Tools.Files.read;
+        let purgeReadSeq = 0;
+        globalThis.Tools.Files.read = async () => {
+            purgeReadSeq += 1;
+            // Read #1 is inside attempt 0 runSpaceSync(); Read #2 is the pre-write conflict check -> inject concurrent edit!
+            if (purgeReadSeq === 2)
+                injectConflictOnRead = true;
+            return origRead();
+        };
+        // Also simulate local persistence failing ONLY during the final tombstone write (after Space write succeeds!):
+        const origWrite = globalThis.Tools.Files.write;
+        globalThis.Tools.Files.write = async (p, content) => {
+            const res = await origWrite(p, content);
+            // Only fail local store edit after Space write actually succeeded on the retry!
+            if (!content.includes("shared_secret_copy_222"))
+                failLocalStoreEdit = true;
+            return res;
+        };
+
+        const purgeRes = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: remoteDual.idHash, confirmed: true },
+            uiMeta
+        );
+        failLocalStoreEdit = false;
+        assert.equal(purgeRes.ok, true, "Once Space write succeeds, must NOT falsely report removal failed");
+        assert.equal(purgeRes.spaceSaved, true, "Must report shared Space save succeeded");
+        assert.equal(purgeRes.localSaved, false, "Must separately report local save failure");
+        assert.ok(String(purgeRes.localError || "").includes("local storage full"));
+        assert.equal(purgeRes.retries, 1, "Must detect conflict before write and retry after re-merge");
+
+        const finalSpace = JSON.parse(spaceFile);
+        assert.ok(!spaceFile.includes("shared_secret_copy_222"), "Shared quarantined copy removed from Space");
+        assert.ok(finalSpace.skills.some(s => s.id === "concurrent_new_skill"), "Concurrent device's newly added skill preserved after conflict re-merge");
+        const peerClean = finalSpace.skills.find(s => s.id === "clean_peer_skill");
+        assert.equal(peerClean.version, 2, "Concurrent device's edit to clean_peer_skill preserved after conflict re-merge");
+
+        // 3. Finding #3: Set-Cookie FIRST key=value pair ALWAYS checked (even if named path/domain/expires/samesite/secure/httponly/etc.),
+        //    attributes ONLY recognized at subsequent positions (and comma-joined second cookies checked at position 0 too!)
+        const unsafeSetCookies = [
+            "Set-Cookie: path=real_login_tok_1; Path=/; HttpOnly",
+            "Set-Cookie: domain=real_login_tok_2; Domain=.example.com; Secure",
+            "Set-Cookie: expires=real_login_tok_3; Path=/",
+            "Set-Cookie: max-age=real_login_tok_4; Max-Age=3600",
+            "Set-Cookie: samesite=real_login_tok_5; SameSite=Lax",
+            "Set-Cookie: priority=real_login_tok_6; HttpOnly",
+            "Set-Cookie: secure=real_login_tok_7; Secure",
+            "Set-Cookie: httponly=real_login_tok_8; HttpOnly",
+            "Set-Cookie: partitioned=real_login_tok_9; Partitioned",
+            "Set-Cookie: sid=<placeholder>; Path=/, path=real_comma_tok_10; HttpOnly",
+            '{"Set-Cookie": ["path=real_arr_tok_11; Path=/; HttpOnly"]}',
+            "Set-Cookie:\n  - domain=real_yaml_tok_12; Secure; HttpOnly",
+        ];
+        for (const sample of unsafeSetCookies) {
+            assert.ok(lint.scanSecrets(sample).length > 0, `Set-Cookie first-pair secret MUST be blocked: ${sample}`);
+        }
+        const safeSetCookies = [
+            "Set-Cookie: sid=<你的 cookie>; Path=/; Domain=.example.com; Expires=Wed, 21 Oct 2025 07:28:00 GMT; Max-Age=3600; SameSite=Lax; Priority=High; Partitioned; Secure; HttpOnly",
+            "Set-Cookie: path=<placeholder>; Path=/; HttpOnly",
+            '{"Set-Cookie": ["sid=<你的 cookie>; Path=/; HttpOnly; Secure"]}',
+        ];
+        for (const sample of safeSetCookies) {
+            assert.deepEqual(lint.scanSecrets(sample), [], `Valid placeholder Set-Cookie with attributes should pass: ${sample}`);
+        }
+
+        // 4. Finding #4: Multiple short-option `-b` (and bundled `-sLb` / attached `-bsid=...` / multiline `\`) parsed in the SAME curl command for BOTH save and review/redaction!
+        const multiShortCookieCmds = [
+            ['curl -b "a=<placeholder>" -b "xs=real_short_2" https://api.example.com', "real_short_2"],
+            ['curl -b a=<placeholder> -b xs=real_short_3 https://api.example.com', "real_short_3"],
+            ['curl -sLb "a=<placeholder>" -sSLb"xs=real_short_4" https://api.example.com', "real_short_4"],
+            ['curl -b "a=<placeholder>" -bsid=real_short_5 https://api.example.com', "real_short_5"],
+            ['curl -b cookies.txt -b "xs=real_short_6" https://api.example.com', "real_short_6"],
+            ['curl -H "Accept: */*" -b "a=<placeholder>" \\\n  -b \'xs=real_short_7\' https://api.example.com', "real_short_7"],
+            ['{"cmd": "curl -b \\"a=<placeholder>\\" -b \\"xs=real_short_8\\" https://api.example.com"}', "real_short_8"],
+        ];
+        for (const [cmd, secret] of multiShortCookieCmds) {
+            assert.ok(lint.scanSecrets(cmd).length > 0, `scanSecrets MUST block multi short-option curl -b: ${cmd}`);
+            const redacted = lint.redactSecrets(cmd);
+            assertNoLeaks(redacted, [secret], cmd);
+        }
+        // Safe multi `-b` commands (cookie jar + all placeholders, or non-curl `-b`) must pass cleanly
+        assert.deepEqual(lint.scanSecrets('curl -b cookies.txt -b "a=<placeholder>; b=<你的 cookie>" https://api.example.com'), []);
+        assert.deepEqual(lint.scanSecrets('curl -sLb "a=<placeholder>" -b "b=<placeholder>" https://api.example.com'), []);
+        assert.equal(lint.redactSecrets("git checkout -b feature/auth && git switch -c dev"), "git checkout -b feature/auth && git switch -c dev");
     }],
 ];

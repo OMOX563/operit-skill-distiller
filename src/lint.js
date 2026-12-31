@@ -489,35 +489,247 @@ function unwrapCookieToken(raw) {
 }
 /**
  * Checks EVERY `;`-separated key=value pair inside a `Cookie` or `Set-Cookie` value.
- * Returns true ONLY when every non-attribute pair's value is empty or a complete placeholder.
+ * Returns true ONLY when every checked pair's value is empty or a complete placeholder.
+ * Per RFC 6265, for `Set-Cookie` the FIRST non-empty segment of each cookie entry is
+ * ALWAYS the `<cookie-name>=<cookie-value>` pair (never an attribute, even if named
+ * `path`, `domain`, `secure`, etc.); standard `Set-Cookie` attributes are recognized
+ * ONLY at subsequent positions (`segIndex > 0`).
  */
 function isCookieHeaderSafe(rawCookieValue, isSetCookie) {
     const outer = unwrapCookieToken(rawCookieValue);
     if (!outer || PLACEHOLDER_VALUE.test(outer))
         return true;
-    const segments = outer.split(";");
-    for (const rawSeg of segments) {
-        const seg = rawSeg.trim();
-        if (!seg)
-            continue;
-        const eqIdx = seg.indexOf("=");
-        if (eqIdx > 0) {
-            const key = unwrapCookieToken(seg.slice(0, eqIdx)).toLowerCase();
-            if (isSetCookie && SET_COOKIE_NON_SECRET_ATTRS.has(key))
+    // For comma-joined multi-Set-Cookie headers (e.g. `a=<p>; Path=/, b=real_tok; HttpOnly`),
+    // split on commas that start a new `<name>=...` cookie while keeping `Expires=Wed, 21 Oct ...` intact.
+    const entries = isSetCookie ? outer.split(/,(?=\s*[^;=,\s]+=)/) : [outer];
+    for (const entry of entries) {
+        const segments = entry.split(";");
+        let segIndex = 0;
+        for (const rawSeg of segments) {
+            const seg = rawSeg.trim();
+            if (!seg)
                 continue;
-            const rhs = unwrapCookieToken(seg.slice(eqIdx + 1));
-            if (rhs && !PLACEHOLDER_VALUE.test(rhs))
-                return false;
-        }
-        else {
-            const bare = unwrapCookieToken(seg);
-            if (isSetCookie && SET_COOKIE_NON_SECRET_ATTRS.has(bare.toLowerCase()))
-                continue;
-            if (bare && !PLACEHOLDER_VALUE.test(bare))
-                return false;
+            const isFirstPair = segIndex === 0;
+            segIndex += 1;
+            const eqIdx = seg.indexOf("=");
+            if (eqIdx > 0) {
+                const key = unwrapCookieToken(seg.slice(0, eqIdx)).toLowerCase();
+                if (isSetCookie && !isFirstPair && SET_COOKIE_NON_SECRET_ATTRS.has(key))
+                    continue;
+                const rhs = unwrapCookieToken(seg.slice(eqIdx + 1));
+                if (rhs && !PLACEHOLDER_VALUE.test(rhs))
+                    return false;
+            }
+            else {
+                const bare = unwrapCookieToken(seg);
+                if (isSetCookie && !isFirstPair && SET_COOKIE_NON_SECRET_ATTRS.has(bare.toLowerCase()))
+                    continue;
+                if (bare && !PLACEHOLDER_VALUE.test(bare))
+                    return false;
+            }
         }
     }
     return true;
+}
+const CURL_SHORT_OPTS_WITH_ARG = new Set([
+    "A", "C", "D", "E", "F", "H", "K", "P", "Q", "T", "U", "X", "Y",
+    "c", "d", "e", "m", "o", "r", "t", "w", "x", "y", "z",
+]);
+function isPlainCookieJarPath(rawVal, quoted) {
+    return !quoted && /\.(?:txt|jar|cookie|cookies)$/i.test(rawVal) && !rawVal.includes("=");
+}
+function detectTokenQuoteWrapper(rawSlice) {
+    if (rawSlice.length >= 4 && ((rawSlice.startsWith('\\"') && rawSlice.endsWith('\\"')) || (rawSlice.startsWith("\\'") && rawSlice.endsWith("\\'"))))
+        return { open: rawSlice.slice(0, 2), close: rawSlice.slice(-2), inner: rawSlice.slice(2, -2), quoted: true };
+    if (rawSlice.length >= 2 && ((rawSlice[0] === '"' && rawSlice[rawSlice.length - 1] === '"')
+        || (rawSlice[0] === "'" && rawSlice[rawSlice.length - 1] === "'")
+        || (rawSlice[0] === "`" && rawSlice[rawSlice.length - 1] === "`")))
+        return { open: rawSlice[0], close: rawSlice[rawSlice.length - 1], inner: rawSlice.slice(1, -1), quoted: true };
+    return { open: "", close: "", inner: rawSlice, quoted: false };
+}
+/**
+ * Linear-time O(n) parser for `curl` commands that extracts EVERY short-option
+ * `-b` (including repeated `-b ... -b ...`, bundled `-sLb`, attached `-bsid=...`,
+ * `-b"..."`, `-b=...`, and `\` line continuations) as well as `-u` / `--cookie` /
+ * `--user` arguments within the same command.
+ */
+function findCurlOptionArgs(text) {
+    const results = [];
+    const curlRe = /\bcurl\b/gi;
+    let m = curlRe.exec(text);
+    while (m) {
+        const prev = m.index > 0 ? text[m.index - 1] : "";
+        if (prev === "/" || prev === "." || prev === "-" || prev === "_") {
+            m = curlRe.exec(text);
+            continue;
+        }
+        const stopAtBacktick = prev === "`";
+        const tokens = [];
+        let pos = m.index + m[0].length;
+        const len = text.length;
+        while (pos < len) {
+            // Skip spaces/tabs and shell line continuations (`\` + newline).
+            while (pos < len) {
+                const c = text[pos];
+                if (c === " " || c === "\t") {
+                    pos += 1;
+                    continue;
+                }
+                if (c === "\\" && (text[pos + 1] === "\n" || (text[pos + 1] === "\r" && text[pos + 2] === "\n"))) {
+                    pos += text[pos + 1] === "\r" ? 3 : 2;
+                    continue;
+                }
+                break;
+            }
+            if (pos >= len)
+                break;
+            const c0 = text[pos];
+            if (c0 === "\n" || c0 === "\r" || c0 === ";" || c0 === "|" || c0 === "&" || c0 === ")" || (stopAtBacktick && c0 === "`"))
+                break;
+            const tokStart = pos;
+            while (pos < len) {
+                const ch = text[pos];
+                if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&" || ch === ")" || (stopAtBacktick && ch === "`"))
+                    break;
+                if (ch === "\\" && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
+                    const q = text[pos + 1];
+                    pos += 2;
+                    while (pos < len && text[pos] !== "\n" && text[pos] !== "\r") {
+                        if (text[pos] === "\\" && text[pos + 1] === q) {
+                            pos += 2;
+                            break;
+                        }
+                        if (text[pos] === "\\" && pos + 1 < len) {
+                            pos += 2;
+                            continue;
+                        }
+                        pos += 1;
+                    }
+                    continue;
+                }
+                if (ch === '"' || ch === "'" || (!stopAtBacktick && ch === "`")) {
+                    const q = ch;
+                    pos += 1;
+                    while (pos < len && text[pos] !== "\n" && text[pos] !== "\r") {
+                        if (q === '"' && text[pos] === "\\" && pos + 1 < len) {
+                            pos += 2;
+                            continue;
+                        }
+                        if (text[pos] === q) {
+                            pos += 1;
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    continue;
+                }
+                if (ch === "\\" && pos + 1 < len && text[pos + 1] !== "\n" && text[pos + 1] !== "\r") {
+                    pos += 2;
+                    continue;
+                }
+                pos += 1;
+            }
+            if (pos > tokStart)
+                tokens.push({ start: tokStart, end: pos, raw: text.slice(tokStart, pos) });
+        }
+        const pushArg = (kind, valStart, valEnd) => {
+            if (valEnd <= valStart)
+                return;
+            const rawSlice = text.slice(valStart, valEnd);
+            const wrap = detectTokenQuoteWrapper(rawSlice);
+            results.push({
+                kind,
+                valStart,
+                valEnd,
+                open: wrap.open,
+                close: wrap.close,
+                rawVal: wrap.inner.trim(),
+                quoted: wrap.quoted,
+            });
+        };
+        for (let t = 0; t < tokens.length; t++) {
+            const tok = tokens[t];
+            if (tok.raw === "--")
+                break;
+            if (tok.raw === "--cookie") {
+                if (t + 1 < tokens.length) {
+                    const next = tokens[++t];
+                    pushArg("cookie", next.start, next.end);
+                }
+                continue;
+            }
+            if (/^--cookie=/i.test(tok.raw)) {
+                pushArg("cookie", tok.start + 9, tok.end);
+                continue;
+            }
+            if (tok.raw === "--user") {
+                if (t + 1 < tokens.length) {
+                    const next = tokens[++t];
+                    pushArg("user", next.start, next.end);
+                }
+                continue;
+            }
+            if (/^--user=/i.test(tok.raw)) {
+                pushArg("user", tok.start + 7, tok.end);
+                continue;
+            }
+            if (tok.raw.length >= 2 && tok.raw[0] === "-" && tok.raw[1] !== "-") {
+                for (let i = 1; i < tok.raw.length; i++) {
+                    const opt = tok.raw[i];
+                    if (opt === "b" || opt === "u") {
+                        const kind = opt === "b" ? "cookie" : "user";
+                        if (i + 1 < tok.raw.length) {
+                            let vStart = tok.start + i + 1;
+                            const tail = tok.raw.slice(i + 1);
+                            if (tail.startsWith("=") && (tail.length > 1) && (/^=(?:\\?["'`]|[^=\s]+=|[^:\s]*:)/.test(tail)))
+                                vStart += 1;
+                            pushArg(kind, vStart, tok.end);
+                        }
+                        else if (t + 1 < tokens.length) {
+                            const next = tokens[++t];
+                            pushArg(kind, next.start, next.end);
+                        }
+                        break;
+                    }
+                    if (CURL_SHORT_OPTS_WITH_ARG.has(opt)) {
+                        if (i + 1 === tok.raw.length && t + 1 < tokens.length)
+                            t += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        curlRe.lastIndex = Math.max(pos, m.index + m[0].length);
+        m = curlRe.exec(text);
+    }
+    return results;
+}
+function redactCurlOptions(text) {
+    const hits = findCurlOptionArgs(text);
+    if (hits.length === 0)
+        return text;
+    let out = "";
+    let cursor = 0;
+    for (const hit of hits) {
+        if (hit.valStart < cursor)
+            continue;
+        if (hit.kind === "cookie") {
+            if (!hit.rawVal || isPlainCookieJarPath(hit.rawVal, hit.quoted))
+                continue;
+            out += text.slice(cursor, hit.valStart) + hit.open + REDACTED_TEXT + hit.close;
+            cursor = hit.valEnd;
+        }
+        else if (hit.kind === "user") {
+            const colonIdx = hit.rawVal.indexOf(":");
+            if (colonIdx < 0 || colonIdx === hit.rawVal.length - 1)
+                continue;
+            const userPart = hit.rawVal.slice(0, colonIdx);
+            out += text.slice(cursor, hit.valStart) + hit.open + `${userPart}:${REDACTED_TEXT}` + hit.close;
+            cursor = hit.valEnd;
+        }
+    }
+    out += text.slice(cursor);
+    return out;
 }
 function extractCookieHeaderSpan(text, matchIndex, valStart, closeSlashes, closeQuote) {
     const lineEnd = findLineEnd(text, valStart);
@@ -749,23 +961,40 @@ function scanSecrets(text) {
     }
     CLI_USER_CRED_REDACT.lastIndex = 0;
     let cookieBlocked = false;
-    for (const cookieRe of [CLI_COOKIE_REDACT, CLI_CURL_B_COOKIE_REDACT]) {
-        cookieRe.lastIndex = 0;
-        let cookieMatch = cookieRe.exec(text);
+    let userBlocked = false;
+    for (const hit of findCurlOptionArgs(text)) {
+        if (hit.kind === "cookie") {
+            if (hit.rawVal && !isPlainCookieJarPath(hit.rawVal, hit.quoted) && !isCookieHeaderSafe(hit.rawVal, false)) {
+                cookieBlocked = true;
+            }
+        }
+        else if (hit.kind === "user") {
+            const colonIdx = hit.rawVal.indexOf(":");
+            if (colonIdx >= 0) {
+                const pwd = hit.rawVal.slice(colonIdx + 1).trim();
+                if (pwd && !PLACEHOLDER_VALUE.test(pwd))
+                    userBlocked = true;
+            }
+        }
+    }
+    if (userBlocked)
+        blockers.push("疑似包含命令行明文账号密码（-u/--user）");
+    if (!cookieBlocked) {
+        CLI_COOKIE_REDACT.lastIndex = 0;
+        let cookieMatch = CLI_COOKIE_REDACT.exec(text);
         while (cookieMatch) {
             const rawVal = String(cookieMatch[2] ?? cookieMatch[3] ?? cookieMatch[4] ?? cookieMatch[5] ?? "").trim();
-            const isCookieFile = cookieMatch[5] !== undefined && /\.(?:txt|jar|cookie|cookies)$/i.test(rawVal) && !rawVal.includes("=");
+            const isCookieFile = cookieMatch[5] !== undefined && isPlainCookieJarPath(rawVal, false);
             if (rawVal && !isCookieFile && !isCookieHeaderSafe(rawVal, false)) {
-                blockers.push("疑似包含命令行 Cookie 凭据（--cookie/-b）");
                 cookieBlocked = true;
                 break;
             }
-            cookieMatch = cookieRe.exec(text);
+            cookieMatch = CLI_COOKIE_REDACT.exec(text);
         }
-        cookieRe.lastIndex = 0;
-        if (cookieBlocked)
-            break;
+        CLI_COOKIE_REDACT.lastIndex = 0;
     }
+    if (cookieBlocked)
+        blockers.push("疑似包含命令行 Cookie 凭据（--cookie/-b）");
     URL_CREDENTIAL_PATTERN.lastIndex = 0;
     let urlMatch = URL_CREDENTIAL_PATTERN.exec(text);
     while (urlMatch) {
@@ -864,6 +1093,7 @@ function redactSecrets(text) {
     for (const pattern of TOKEN_REDACT_PATTERNS)
         out = out.replace(pattern, REDACTED_TEXT);
     out = out.replace(URL_CREDENTIAL_PATTERN, (_m, head, _pwd, tail) => `${head}${REDACTED_TEXT}${tail}`);
+    out = redactCurlOptions(out);
     out = out.replace(CLI_USER_CRED_REDACT, (_m, prefix, dqUser, _dqPass, sqUser, _sqPass, btUser, _btPass, bareUser) => {
         if (dqUser !== undefined)
             return `${prefix}"${dqUser}:${REDACTED_TEXT}"`;
@@ -873,8 +1103,12 @@ function redactSecrets(text) {
             return `${prefix}\`${btUser}:${REDACTED_TEXT}\``;
         return `${prefix}${bareUser}:${REDACTED_TEXT}`;
     });
-    out = out.replace(CLI_COOKIE_REDACT, (_m, prefix) => `${prefix}${REDACTED_TEXT}`);
-    out = out.replace(CLI_CURL_B_COOKIE_REDACT, (_m, prefix) => `${prefix}${REDACTED_TEXT}`);
+    out = out.replace(CLI_COOKIE_REDACT, (full, prefix, dq, sq, bt, bare) => {
+        const rawVal = String(dq ?? sq ?? bt ?? bare ?? "").trim();
+        if (bare !== undefined && isPlainCookieJarPath(rawVal, false))
+            return full;
+        return `${prefix}${REDACTED_TEXT}`;
+    });
     out = out.replace(BEARER_REDACT_PATTERN, REDACTED_TEXT);
     out = out.replace(BASIC_TOKEN_CANDIDATE, (full, g1, g2, g3, g4, g5, g6, g7, g8) => {
         const quoted = g8 === undefined;

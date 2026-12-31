@@ -1050,8 +1050,16 @@ function yamlScalar(value) {
     const clean = String(value ?? "").replace(/\r?\n/g, " ").trim();
     if (!clean)
         return '""';
-    if (/^[A-Za-z0-9._-]+$/.test(clean) && !/^(?:true|false|null|yes|no|on|off|~)$/i.test(clean))
+    // Quote any string that YAML 1.2 Core Schema (or YAML 1.1) would interpret as a
+    // number, boolean, or null (e.g. "2026", "001", "3.14", "0x1a", "0o77", "1e5",
+    // ".inf", ".nan", "true", "null", "yes", "on", "-1") so exported skills round-trip.
+    if (/^[A-Za-z0-9._-]+$/.test(clean)
+        && !/^[-+.]/.test(clean)
+        && !/^(?:true|false|null|yes|no|on|off|y|n|~)$/i.test(clean)
+        && resolveYamlCoreScalar(clean) === clean
+        && !/^0[0-7]+$/.test(clean)) {
         return clean;
+    }
     return JSON.stringify(clean);
 }
 function yamlList(items) {
@@ -1269,7 +1277,97 @@ function validatePlainScalar(value, fieldLabel) {
     }
     return null;
 }
-function parseYamlFlowValue(src, pos, fieldLabel, depth) {
+function applyYamlCoreTag(tag, rawVal, wasQuoted, fieldLabel) {
+    if (!tag)
+        return { value: rawVal };
+    switch (tag) {
+        case "!!str":
+        case "tag:yaml.org,2002:str":
+            if (rawVal === null || rawVal === undefined)
+                return { value: "" };
+            if (typeof rawVal === "object")
+                return { error: `frontmatter 标签 ${tag} 不能用于集合类型（字段 ${fieldLabel}）` };
+            return { value: String(rawVal) };
+        case "!!null":
+        case "tag:yaml.org,2002:null":
+            if (rawVal === null || rawVal === "" || (!wasQuoted && typeof rawVal === "string" && /^(?:null|Null|NULL|~)$/.test(rawVal)))
+                return { value: null };
+            return { error: `frontmatter 标签 ${tag} 的值非法（字段 ${fieldLabel}）` };
+        case "!!bool":
+        case "tag:yaml.org,2002:bool": {
+            if (typeof rawVal === "boolean")
+                return { value: rawVal };
+            const s = String(rawVal ?? "").trim();
+            if (/^(?:true|True|TRUE)$/.test(s))
+                return { value: true };
+            if (/^(?:false|False|FALSE)$/.test(s))
+                return { value: false };
+            return { error: `frontmatter 标签 ${tag} 的值不是合法布尔值（字段 ${fieldLabel}）` };
+        }
+        case "!!int":
+        case "tag:yaml.org,2002:int": {
+            if (typeof rawVal === "number" && Number.isInteger(rawVal))
+                return { value: rawVal };
+            const s = String(rawVal ?? "").trim();
+            if (/^[-+]?[0-9]+$/.test(s))
+                return { value: Number(s) };
+            if (/^0o[0-7]+$/.test(s))
+                return { value: parseInt(s.slice(2), 8) };
+            if (/^0x[0-9a-fA-F]+$/.test(s))
+                return { value: parseInt(s.slice(2), 16) };
+            return { error: `frontmatter 标签 ${tag} 的值不是合法整数（字段 ${fieldLabel}）` };
+        }
+        case "!!float":
+        case "tag:yaml.org,2002:float": {
+            if (typeof rawVal === "number")
+                return { value: rawVal };
+            const resolved = resolveYamlCoreScalar(String(rawVal ?? "").trim());
+            if (typeof resolved === "number")
+                return { value: resolved };
+            return { error: `frontmatter 标签 ${tag} 的值不是合法浮点数（字段 ${fieldLabel}）` };
+        }
+        case "!!seq":
+        case "tag:yaml.org,2002:seq":
+            if (Array.isArray(rawVal))
+                return { value: rawVal };
+            return { error: `frontmatter 标签 ${tag} 仅适用于列表（字段 ${fieldLabel}）` };
+        case "!!map":
+        case "tag:yaml.org,2002:map":
+            if (rawVal && typeof rawVal === "object" && !Array.isArray(rawVal))
+                return { value: rawVal };
+            return { error: `frontmatter 标签 ${tag} 仅适用于映射（字段 ${fieldLabel}）` };
+        default:
+            return { error: `frontmatter 包含暂不支持的 YAML 标签 ${tag}（字段 ${fieldLabel}）` };
+    }
+}
+function extractYamlNodeProperties(raw) {
+    let rest = raw.trim();
+    let anchor = "";
+    let tag = "";
+    for (let step = 0; step < 2; step++) {
+        if (!anchor && rest.startsWith("&")) {
+            const m = rest.match(/^&([^\s,\[\]\{\}]+)(?:[ \t]+([\s\S]*)|$)/);
+            if (!m)
+                return { error: "frontmatter YAML 锚点语法非法" };
+            anchor = m[1];
+            rest = (m[2] ?? "").trim();
+            continue;
+        }
+        if (!tag && rest.startsWith("!")) {
+            const m = rest.match(/^(![^\s,\[\]\{\}]*)(?:[ \t]+([\s\S]*)|$)/);
+            if (!m)
+                return { error: "frontmatter YAML 标签语法非法" };
+            tag = m[1];
+            if (tag.startsWith("!<") && tag.endsWith(">"))
+                tag = tag.slice(2, -1);
+            rest = (m[2] ?? "").trim();
+            continue;
+        }
+        break;
+    }
+    return { anchor, tag, rest };
+}
+function parseYamlFlowValue(src, pos, fieldLabel, depth, anchors) {
     if (depth > 8)
         return { error: `frontmatter 嵌套层级过深（字段 ${fieldLabel}）` };
     const skipWs = () => {
@@ -1289,29 +1387,98 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
     skipWs();
     if (pos >= src.length)
         return { error: `frontmatter 流式结构意外结束（字段 ${fieldLabel}）` };
+    // Support YAML 1.2 anchors (`&name`), aliases (`*name`), and core tags (`!!str`, etc.) inside flow collections.
+    let anchor = "";
+    let tag = "";
+    for (let step = 0; step < 2; step++) {
+        skipWs();
+        if (pos >= src.length)
+            break;
+        if (!anchor && src[pos] === "&") {
+            let end = pos + 1;
+            while (end < src.length && !/[\s,\[\]\{\}]/.test(src[end]))
+                end += 1;
+            anchor = src.slice(pos + 1, end);
+            if (!anchor)
+                return { error: `frontmatter 流式锚点语法非法（字段 ${fieldLabel}）` };
+            pos = end;
+            continue;
+        }
+        if (!tag && src[pos] === "!") {
+            let end = pos + 1;
+            while (end < src.length && !/[\s,\[\]\{\}]/.test(src[end]))
+                end += 1;
+            tag = src.slice(pos, end);
+            if (tag.startsWith("!<") && tag.endsWith(">"))
+                tag = tag.slice(2, -1);
+            pos = end;
+            continue;
+        }
+        break;
+    }
+    skipWs();
+    if (pos >= src.length)
+        return { error: `frontmatter 流式结构意外结束（字段 ${fieldLabel}）` };
+    const finalize = (val, next, wasQuoted = false) => {
+        const tagged = applyYamlCoreTag(tag, val, wasQuoted, fieldLabel);
+        if (tagged.error)
+            return tagged;
+        if (anchor && anchors)
+            anchors.set(anchor, tagged.value);
+        return { value: tagged.value, next };
+    };
     const ch = src[pos];
+    if (ch === "*") {
+        let end = pos + 1;
+        while (end < src.length && !/[\s,\[\]\{\}]/.test(src[end]))
+            end += 1;
+        const aliasName = src.slice(pos + 1, end);
+        if (!aliasName || !anchors || !anchors.has(aliasName))
+            return { error: `frontmatter 引用了未定义的 YAML 别名 *${aliasName}（字段 ${fieldLabel}）` };
+        return finalize(anchors.get(aliasName), end, false);
+    }
     if (ch === "[") {
         pos += 1;
         const arr = [];
         skipWs();
         if (pos < src.length && src[pos] === "]")
-            return { value: arr, next: pos + 1 };
+            return finalize(arr, pos + 1);
         while (pos < src.length) {
-            const item = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+            const item = parseYamlFlowValue(src, pos, fieldLabel, depth + 1, anchors);
             if (item.error)
                 return item;
-            arr.push(item.value);
             pos = item.next;
             skipWs();
+            // YAML 1.2 single-pair implicit mapping inside flow sequence: `[作者: 张三]` -> `[{ 作者: "张三" }]`.
+            if (pos < src.length && src[pos] === ":") {
+                const pairKey = item.value === null || item.value === undefined ? "" : String(item.value).trim();
+                if (!pairKey)
+                    return { error: `frontmatter 流式列表映射键非法（字段 ${fieldLabel}）` };
+                pos += 1;
+                skipWs();
+                let pairVal = null;
+                if (pos < src.length && src[pos] !== "," && src[pos] !== "]") {
+                    const vr = parseYamlFlowValue(src, pos, fieldLabel, depth + 1, anchors);
+                    if (vr.error)
+                        return vr;
+                    pairVal = vr.value;
+                    pos = vr.next;
+                    skipWs();
+                }
+                arr.push({ [pairKey]: pairVal });
+            }
+            else {
+                arr.push(item.value);
+            }
             if (pos < src.length && src[pos] === ",") {
                 pos += 1;
                 skipWs();
                 if (pos < src.length && src[pos] === "]")
-                    return { value: arr, next: pos + 1 };
+                    return finalize(arr, pos + 1);
                 continue;
             }
             if (pos < src.length && src[pos] === "]")
-                return { value: arr, next: pos + 1 };
+                return finalize(arr, pos + 1);
             return { error: `frontmatter 列表缺少逗号或右括号（字段 ${fieldLabel}）` };
         }
         return { error: `frontmatter 列表未闭合（字段 ${fieldLabel}）` };
@@ -1321,9 +1488,9 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
         const obj = {};
         skipWs();
         if (pos < src.length && src[pos] === "}")
-            return { value: obj, next: pos + 1 };
+            return finalize(obj, pos + 1);
         while (pos < src.length) {
-            const keyRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+            const keyRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1, anchors);
             if (keyRes.error)
                 return keyRes;
             const keyStr = keyRes.value === null || keyRes.value === undefined ? "" : String(keyRes.value).trim();
@@ -1340,7 +1507,7 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
                 val = null;
             }
             else {
-                const valRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+                const valRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1, anchors);
                 if (valRes.error)
                     return valRes;
                 val = valRes.value;
@@ -1352,11 +1519,11 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
                 pos += 1;
                 skipWs();
                 if (pos < src.length && src[pos] === "}")
-                    return { value: obj, next: pos + 1 };
+                    return finalize(obj, pos + 1);
                 continue;
             }
             if (pos < src.length && src[pos] === "}")
-                return { value: obj, next: pos + 1 };
+                return finalize(obj, pos + 1);
             return { error: `frontmatter 流式映射缺少逗号或右大括号（字段 ${fieldLabel}）` };
         }
         return { error: `frontmatter 流式映射未闭合（字段 ${fieldLabel}）` };
@@ -1369,27 +1536,59 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
         const parsed = ch === '"' ? parseYamlDoubleQuoted(slice, fieldLabel) : parseYamlSingleQuoted(slice, fieldLabel);
         if (parsed.error)
             return parsed;
-        return { value: parsed.value, next: pos + closeRel + 1 };
+        return finalize(parsed.value, pos + closeRel + 1, true);
     }
-    // Plain flow scalar stops at `,`, `]`, `}`, or `:` followed by whitespace/flow-indicator/EOF.
+    // Plain flow scalar stops at `,`, `]`, `}`, `[`, `{`, ` #` comment, or `:` followed by whitespace/flow-indicator/EOF.
+    // Newlines inside flow plain scalars fold per YAML 1.2 (single newline -> space, blank line -> `\n`).
     let end = pos;
+    const rawParts = [];
+    let segStart = pos;
+    let sawBlankLine = false;
     while (end < src.length) {
         const c = src[end];
-        if (c === "," || c === "]" || c === "}" || c === "[" || c === "{" || c === "\n")
+        if (c === "," || c === "]" || c === "}" || c === "[" || c === "{")
             break;
-        if (c === "#" && end > pos && (src[end - 1] === " " || src[end - 1] === "\t"))
+        if (c === "#" && end > pos && (src[end - 1] === " " || src[end - 1] === "\t" || src[end - 1] === "\n"))
             break;
-        if (c === ":" && (end + 1 >= src.length || /[ \t\n,\]\}]/.test(src[end + 1])))
+        if (c === ":" && (end + 1 >= src.length || /[ \t\r\n,\]\}]/.test(src[end + 1])))
             break;
+        if (c === "\n" || c === "\r") {
+            const chunk = src.slice(segStart, end).trim();
+            if (chunk) {
+                if (rawParts.length > 0)
+                    rawParts.push(sawBlankLine ? "\n" + chunk : " " + chunk);
+                else
+                    rawParts.push(chunk);
+                sawBlankLine = false;
+            }
+            let nlCount = 0;
+            while (end < src.length && (src[end] === "\n" || src[end] === "\r" || src[end] === " " || src[end] === "\t")) {
+                if (src[end] === "\n")
+                    nlCount += 1;
+                end += 1;
+            }
+            if (nlCount > 1)
+                sawBlankLine = true;
+            segStart = end;
+            continue;
+        }
         end += 1;
     }
-    const text = src.slice(pos, end).trim();
+    const tailChunk = src.slice(segStart, end).trim();
+    if (tailChunk) {
+        if (rawParts.length > 0)
+            rawParts.push(sawBlankLine ? "\n" + tailChunk : " " + tailChunk);
+        else
+            rawParts.push(tailChunk);
+    }
+    const text = rawParts.join("").trim();
     if (!text)
         return { error: `frontmatter 流式元素为空或语法错误（字段 ${fieldLabel}）` };
     const plainErr = validatePlainScalar(text, fieldLabel);
     if (plainErr)
         return { error: plainErr };
-    return { value: resolveYamlCoreScalar(text), next: end };
+    const resolvedVal = (tag === "!!str" || tag === "tag:yaml.org,2002:str") ? text : resolveYamlCoreScalar(text);
+    return finalize(resolvedVal, end, false);
 }
 function findFlowEnd(text) {
     let depth = 0;
@@ -1464,7 +1663,8 @@ function parseYamlKeyLine(trimmed) {
         if (closeIdx < 0)
             return null;
         const after = trimmed.slice(closeIdx + 1);
-        const colonMatch = after.match(/^[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
+        // Per YAML 1.2 JSON compatibility, whitespace after `:` is optional when the key is quoted (`"作者":"张三"`).
+        const colonMatch = after.match(/^[ \t]*:[ \t]*(.*)$/);
         if (!colonMatch)
             return null;
         const parsedKey = trimmed[0] === '"'
@@ -1474,11 +1674,13 @@ function parseYamlKeyLine(trimmed) {
             return null;
         return { key: parsedKey.value.trim(), rest: colonMatch[1] ?? "" };
     }
-    // YAML 1.2 plain mapping key: supports Unicode/Chinese characters, digits, punctuation,
-    // and internal spaces up to the first `:` followed by whitespace or end-of-line.
+    // YAML 1.2 plain block mapping key: supports Unicode/Chinese characters, digits,
+    // punctuation (including internal `[`/`]`/`{`/`}`), and internal spaces up to the
+    // first `:` followed by whitespace or end-of-line.
     const first = trimmed[0];
-    if (first === "#" || first === "-" && (trimmed.length === 1 || trimmed[1] === " " || trimmed[1] === "\t")
-        || first === "?" || first === ":" || first === "," || first === "[" || first === "]"
+    const secondIsSep = trimmed.length === 1 || trimmed[1] === " " || trimmed[1] === "\t";
+    if (first === "#" || ((first === "-" || first === "?" || first === ":") && secondIsSep)
+        || first === "," || first === "[" || first === "]"
         || first === "{" || first === "}" || first === "@" || first === "`" || first === "%"
         || first === "!" || first === "&" || first === "*") {
         return null;
@@ -1488,8 +1690,6 @@ function parseYamlKeyLine(trimmed) {
         const ch = trimmed[i];
         if (ch === "#" && i > 0 && (trimmed[i - 1] === " " || trimmed[i - 1] === "\t"))
             break;
-        if (ch === "[" || ch === "]" || ch === "{" || ch === "}")
-            return null;
         if (ch === ":" && (i + 1 === trimmed.length || trimmed[i + 1] === " " || trimmed[i + 1] === "\t")) {
             colonAt = i;
             break;
@@ -1506,6 +1706,7 @@ function parseYamlKeyLine(trimmed) {
 function parseYamlFrontmatter(headerText) {
     const rawLines = headerText.split("\n");
     const lineCount = rawLines.length;
+    const anchors = new Map();
     const indentInfo = (idx) => {
         const line = rawLines[idx];
         let spaces = 0;
@@ -1527,10 +1728,30 @@ function parseYamlFrontmatter(headerText) {
         return null;
     };
     const parseValueFromRest = (restRaw, startIdx, parentIndent, fieldLabel, depth) => {
-        const restTrim = restRaw.trim();
-        // Reject unsupported YAML tags, anchors, aliases.
-        if (/^(?:![A-Za-z0-9_!-]*|&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)(?:[ \t]|$)/.test(restTrim)) {
-            return { error: `frontmatter 包含暂不支持的 YAML 标签/锚点语法（字段 ${fieldLabel}）` };
+        const props = extractYamlNodeProperties(restRaw);
+        if (props.error)
+            return { error: `${props.error}（字段 ${fieldLabel}）` };
+        const { anchor, tag } = props;
+        const restTrim = props.rest;
+        const wrapResult = (res, wasQuoted = false) => {
+            if (res.error)
+                return res;
+            const tagged = applyYamlCoreTag(tag, res.value, wasQuoted, fieldLabel);
+            if (tagged.error)
+                return tagged;
+            if (anchor)
+                anchors.set(anchor, tagged.value);
+            return { value: tagged.value, nextIdx: res.nextIdx };
+        };
+        // 0. Alias (`*name` + optional trailing `# comment`).
+        if (restTrim.startsWith("*")) {
+            const aliasClean = stripYamlLineComment(restTrim);
+            const aliasMatch = aliasClean.match(/^\*([^\s,\[\]\{\}]+)$/);
+            if (!aliasMatch)
+                return { error: `frontmatter YAML 别名语法非法（字段 ${fieldLabel}）` };
+            if (!anchors.has(aliasMatch[1]))
+                return { error: `frontmatter 引用了未定义的 YAML 别名 *${aliasMatch[1]}（字段 ${fieldLabel}）` };
+            return wrapResult({ value: anchors.get(aliasMatch[1]), nextIdx: startIdx }, false);
         }
         // 1. Block scalar (`|`, `>`, with optional chomp `[+-]` and indent `[1-9]` in either order, + optional ` # comment`).
         if (/^[|>]/.test(restTrim)) {
@@ -1591,7 +1812,7 @@ function parseYamlFrontmatter(headerText) {
                 joined += "\n".repeat(trailingBlanks + (entries.length > 0 ? 1 : 0));
             else if (chomp === "" && entries.length > 0)
                 joined += "\n";
-            return { value: chomp === "+" ? joined : joined.trim(), nextIdx: i };
+            return wrapResult({ value: chomp === "+" ? joined : joined.trim(), nextIdx: i }, true);
         }
         // 2. Flow collection (`[...]` or `{...}`, single or multi-line, optional trailing `# comment`).
         if (restTrim.startsWith("[") || restTrim.startsWith("{")) {
@@ -1602,7 +1823,7 @@ function parseYamlFrontmatter(headerText) {
                 const nextInfo = indentInfo(i + 1);
                 if (nextInfo.hasTabIndent)
                     return { error: `frontmatter 第 ${i + 2} 行包含 Tab 缩进（字段 ${fieldLabel}）` };
-                if (!nextInfo.isBlankOrComment && nextInfo.spaces <= parentIndent)
+                if (!nextInfo.isBlankOrComment && parentIndent > 0 && nextInfo.spaces < parentIndent)
                     break;
                 combined += "\n" + rawLines[i + 1];
                 i += 1;
@@ -1612,10 +1833,10 @@ function parseYamlFrontmatter(headerText) {
                 return { error: `frontmatter 流式集合未闭合或括号不匹配（字段 ${fieldLabel}）` };
             if (!checkYamlTrailingComment(combined.slice(closeAt + 1)))
                 return { error: `frontmatter 流式集合末尾含非法内容（字段 ${fieldLabel}）` };
-            const parsed = parseYamlFlowValue(combined.slice(0, closeAt + 1), 0, fieldLabel, depth + 1);
+            const parsed = parseYamlFlowValue(combined.slice(0, closeAt + 1), 0, fieldLabel, depth + 1, anchors);
             if (parsed.error)
                 return parsed;
-            return { value: parsed.value, nextIdx: i };
+            return wrapResult({ value: parsed.value, nextIdx: i }, false);
         }
         // 3. Single- or multi-line quoted scalar (`"..."` or `'...'`), optional trailing `# comment`.
         if (restTrim.startsWith('"') || restTrim.startsWith("'")) {
@@ -1627,7 +1848,7 @@ function parseYamlFrontmatter(headerText) {
                 const nextInfo = indentInfo(i + 1);
                 if (nextInfo.hasTabIndent)
                     return { error: `frontmatter 第 ${i + 2} 行包含 Tab 缩进（字段 ${fieldLabel}）` };
-                if (!nextInfo.isBlankOrComment && nextInfo.spaces <= parentIndent)
+                if (!nextInfo.isBlankOrComment && parentIndent > 0 && nextInfo.spaces < parentIndent)
                     break;
                 combined += "\n" + (nextInfo.content ? rawLines[i + 1] : "");
                 i += 1;
@@ -1638,14 +1859,14 @@ function parseYamlFrontmatter(headerText) {
             const parsed = q === '"' ? parseYamlDoubleQuoted(combined, fieldLabel) : parseYamlSingleQuoted(combined, fieldLabel);
             if (parsed.error)
                 return parsed;
-            return { value: parsed.value, nextIdx: i };
+            return wrapResult({ value: parsed.value, nextIdx: i }, true);
         }
         // 4. Empty value (or comment-only after colon): inspect nested block below.
         const withoutComment = stripYamlLineComment(restTrim);
         if (!withoutComment) {
             const look = nextMeaningful(startIdx + 1);
             if (!look)
-                return { value: null, nextIdx: startIdx };
+                return wrapResult({ value: null, nextIdx: startIdx }, false);
             if (look.info.hasTabIndent)
                 return { error: `frontmatter 第 ${look.idx + 1} 行使用了 Tab 缩进（字段 ${fieldLabel}）` };
             // YAML allows sequence `- item` at same indent as parent mapping key or indented deeper.
@@ -1654,20 +1875,20 @@ function parseYamlFrontmatter(headerText) {
                 const seq = parseBlockSequence(look.idx, look.info.spaces, fieldLabel, depth + 1);
                 if (seq.error)
                     return seq;
-                return { value: seq.value, nextIdx: seq.nextIdx };
+                return wrapResult({ value: seq.value, nextIdx: seq.nextIdx }, false);
             }
             if (look.info.spaces <= parentIndent)
-                return { value: null, nextIdx: startIdx };
-            // Indented block mapping?
-            if (parseYamlKeyLine(look.info.content)) {
+                return wrapResult({ value: null, nextIdx: startIdx }, false);
+            // Indented block mapping (including explicit `? key`)?
+            if (/^\?(?:[ \t]|$)/.test(look.info.content) || parseYamlKeyLine(look.info.content)) {
                 const map = parseBlockMapping(look.idx, look.info.spaces, depth + 1);
                 if (map.error)
                     return map;
-                return { value: map.value, nextIdx: map.nextIdx };
+                return wrapResult({ value: map.value, nextIdx: map.nextIdx }, false);
             }
             // Indented quoted scalar or flow collection on next line?
             if (look.info.content.startsWith('"') || look.info.content.startsWith("'") || look.info.content.startsWith("[") || look.info.content.startsWith("{")) {
-                return parseValueFromRest(look.info.content, look.idx, parentIndent, fieldLabel, depth);
+                return wrapResult(parseValueFromRest(look.info.content, look.idx, parentIndent, fieldLabel, depth), false);
             }
             // Indented multiline plain scalar under empty key line (e.g. `description: # comment\n  line 1\n  line 2`).
             const firstPlain = stripYamlLineComment(look.info.content);
@@ -1704,7 +1925,9 @@ function parseYamlFrontmatter(headerText) {
                 }
                 i += 1;
             }
-            return { value: resolveYamlCoreScalar(parts.join("").trim()), nextIdx: i };
+            const joinedText = parts.join("").trim();
+            const scalarVal = (tag === "!!str" || tag === "tag:yaml.org,2002:str") ? joinedText : resolveYamlCoreScalar(joinedText);
+            return wrapResult({ value: scalarVal, nextIdx: i }, false);
         }
         // 5. Plain scalar on key line, optionally followed by indented continuation lines (with trailing `# comment` support).
         const firstErr = validatePlainScalar(withoutComment, fieldLabel);
@@ -1740,7 +1963,9 @@ function parseYamlFrontmatter(headerText) {
             }
             i += 1;
         }
-        return { value: resolveYamlCoreScalar(parts.join("").trim()), nextIdx: i };
+        const joinedText = parts.join("").trim();
+        const scalarVal = (tag === "!!str" || tag === "tag:yaml.org,2002:str") ? joinedText : resolveYamlCoreScalar(joinedText);
+        return wrapResult({ value: scalarVal, nextIdx: i }, false);
     };
     const parseBlockSequence = (startIdx, seqIndent, fieldLabel, depth) => {
         if (depth > 8)
@@ -1764,7 +1989,29 @@ function parseYamlFrontmatter(headerText) {
             if (!itemMatch)
                 break;
             const itemRest = itemMatch[1] ?? "";
-            const inlineKv = parseYamlKeyLine(itemRest.trim());
+            const trimmedRest = itemRest.trim();
+            // Nested inline block sequence (`- - item`).
+            if (/^-(?:[ \t]|$)/.test(trimmedRest)) {
+                const subItems = [];
+                const innerRest = trimmedRest.replace(/^-[ \t]*/, "");
+                const firstSub = parseValueFromRest(innerRest, i, seqIndent + 2, fieldLabel, depth + 1);
+                if (firstSub.error)
+                    return firstSub;
+                subItems.push(firstSub.value);
+                lastIdx = firstSub.nextIdx;
+                const more = nextMeaningful(lastIdx + 1);
+                if (more && !more.info.hasTabIndent && more.info.spaces > seqIndent && /^-(?:[ \t]|$)/.test(more.info.content)) {
+                    const tailSeq = parseBlockSequence(more.idx, more.info.spaces, fieldLabel, depth + 1);
+                    if (tailSeq.error)
+                        return tailSeq;
+                    subItems.push(...tailSeq.value);
+                    lastIdx = tailSeq.nextIdx;
+                }
+                items.push(subItems);
+                i = lastIdx + 1;
+                continue;
+            }
+            const inlineKv = parseYamlKeyLine(trimmedRest);
             if (inlineKv) {
                 // Sequence item is an inline-started block mapping (e.g. `- name: foo\n  val: bar`).
                 const itemIndent = seqIndent + 2;
@@ -1817,6 +2064,34 @@ function parseYamlFrontmatter(headerText) {
                 break;
             if (info.spaces > mapIndent)
                 return { error: `frontmatter 格式无法解析：第 ${i + 1} 行存在意外缩进` };
+            // YAML 1.2 explicit block mapping key (`? key\n: value`).
+            if (/^\?(?:[ \t]|$)/.test(info.content)) {
+                const keyRest = info.content.replace(/^\?[ \t]*/, "");
+                const parsedKey = parseValueFromRest(keyRest, i, mapIndent, "explicit_key", depth + 1);
+                if (parsedKey.error)
+                    return parsedKey;
+                const rawKeyStr = parsedKey.value === null || parsedKey.value === undefined ? "" : String(parsedKey.value).trim();
+                if (!rawKeyStr)
+                    return { error: `frontmatter 第 ${i + 1} 行显式键不能为空` };
+                const key = depth === 0 ? rawKeyStr.toLowerCase() : rawKeyStr;
+                if (Object.prototype.hasOwnProperty.call(result, key))
+                    return { error: `frontmatter 包含重复字段：${key}` };
+                lastIdx = parsedKey.nextIdx;
+                const nextLine = nextMeaningful(lastIdx + 1);
+                if (nextLine && !nextLine.info.hasTabIndent && nextLine.info.spaces === mapIndent && /^:(?:[ \t]|$)/.test(nextLine.info.content)) {
+                    const valRest = nextLine.info.content.replace(/^:[ \t]*/, "");
+                    const parsedVal = parseValueFromRest(valRest, nextLine.idx, mapIndent, key, depth);
+                    if (parsedVal.error)
+                        return parsedVal;
+                    result[key] = parsedVal.value;
+                    lastIdx = parsedVal.nextIdx;
+                }
+                else {
+                    result[key] = null;
+                }
+                i = lastIdx + 1;
+                continue;
+            }
             const kv = parseYamlKeyLine(info.content);
             if (!kv)
                 return { error: `frontmatter 格式无法解析：第 ${i + 1} 行不是有效的 key: value 字段` };
@@ -1870,7 +2145,7 @@ function parseSkillMarkdown(raw) {
     if (raw.length > 50000)
         return { error: "markdown 体积过大（上限 50000 字符）" };
     const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
-    const match = normalized.match(/^---[ \t]*\n([\s\S]*?)\n(?:---|\.\.\.)[ \t]*(?:\n([\s\S]*))?$/);
+    const match = normalized.match(/^(?:(?:%YAML[ \t]+1\.2(?:[ \t]+#[^\n]*)?|[ \t]*#[^\n]*)\n)*---(?:[ \t]+#[^\n]*)?[ \t]*\n([\s\S]*?)\n(?:---|\.\.\.)(?:[ \t]+#[^\n]*)?[ \t]*(?:\n([\s\S]*))?$/);
     if (!match)
         return { error: "缺少标准 YAML frontmatter（需以 --- 包裹 name 与 description）" };
     const parsedHeader = parseYamlFrontmatter(match[1]);

@@ -32,6 +32,7 @@ const ctx = {
     chatReadSkills: new Map(),
     spaceTombstones: new Map(),
     lastSpacePushedSig: null,
+    lastSpaceRawSnapshot: null,
     lastSpaceSyncAt: 0,
     spaceSyncWarned: false,
     spaceReadFailed: false,
@@ -167,6 +168,7 @@ function resetRuntime() {
     ctx.chatReadSkills.clear();
     ctx.spaceTombstones = new Map();
     ctx.lastSpacePushedSig = null;
+    ctx.lastSpaceRawSnapshot = null;
     ctx.lastSpaceSyncAt = 0;
     ctx.spaceSyncWarned = false;
     ctx.spaceReadFailed = false;

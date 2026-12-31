@@ -1097,7 +1097,7 @@ export const hermesTests = [
             "---\nname: bad_unclosed_list\ndescription: ok\ntags: [a, b\n---\n## 步骤\n1. x",
             "---\nname: bad_mapping\ndescription: { zh: 'x' }\n---\n## 步骤\n1. x",
             "---\nname: bad_nested\ndescription:\n  zh: 嵌套映射\n---\n## 步骤\n1. x",
-            "---\nname: bad_tag\ndescription: !!str test\n---\n## 步骤\n1. x",
+            "---\nname: bad_tag\ndescription: !custom_tag test\n---\n## 步骤\n1. x",
             "---\nname: bad_line\nnot a valid yaml line\ndescription: ok\n---\n## 步骤\n1. x",
         ];
         for (const md of badCases) {
@@ -1310,6 +1310,98 @@ export const hermesTests = [
             const md = `---\n${nameLine}\ndescription: 合法描述\n---\n## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过`;
             const res = await service.libraryImportSkillMd({ markdown: md });
             assert.equal(res.saved, false, `Non-string YAML 1.2 name MUST be rejected: ${nameLine}`);
+        }
+    }],
+
+    ["HERMES-13: Pure-numeric skill names/tags/categories round-trip via YAML 1.2 export->import + full valid Chinese YAML 1.2 headers", async () => {
+        createMockHost(null, null);
+
+        // 1. Save a skill with pure-numeric name, numeric tags, numeric category, numeric triggers -> export -> delete -> re-import identically!
+        const numericCases = [
+            { id: "2026", tags: ["2026", "001", "3.14", "0x1a", "0o77", "true", "null", "中文"], category: "404", triggers: ["500", "2026"] },
+            { id: "3.14", tags: ["1e5", "-1", "yes", "on"], category: "007", triggers: ["0x10"] },
+        ];
+        for (const tc of numericCases) {
+            const saved = await service.librarySave({
+                name: tc.id,
+                description: "纯数字名称与标签往返测试",
+                content: "## 何时使用\n测试导出导入\n## 步骤\n1. 导出再导入\n## 验证\n完全一致",
+                category: tc.category,
+                tags: tc.tags,
+                triggers: tc.triggers,
+            });
+            assert.equal(saved.saved, true, `Failed to save numeric skill ${tc.id}: ${saved.error}`);
+
+            const exported = await service.libraryExportSkillMd(tc.id);
+            assert.equal(exported.ok, true);
+            assert.ok(exported.markdown.includes(`name: "${tc.id}"`), `Exported numeric name must be quoted:\n${exported.markdown}`);
+            for (const tag of tc.tags) {
+                if (/^(?:[0-9]|-|true|null|yes|on)/i.test(tag)) {
+                    assert.ok(exported.markdown.includes(`"${tag}"`), `Exported numeric/bool tag ${tag} must be quoted:\n${exported.markdown}`);
+                }
+            }
+
+            await service.libraryDelete(tc.id);
+            const reimported = await service.libraryImportSkillMd({ markdown: exported.markdown });
+            assert.equal(reimported.saved, true, `Exported numeric skill ${tc.id} MUST re-import cleanly, got: ${reimported.error}\n${exported.markdown}`);
+            const reloaded = await service.libraryGet(tc.id);
+            assert.equal(reloaded.id, tc.id);
+            assert.equal(reloaded.category, tc.category);
+            assert.deepEqual(reloaded.tags, tc.tags);
+            assert.deepEqual(reloaded.triggers, tc.triggers);
+        }
+
+        // 2. Valid complex Chinese YAML 1.2 headers: %YAML 1.2 directive, comments on ---/..., quoted key without space (`"作者":"张三"`),
+        //    block key with brackets (`标签[中文]: 值`), YAML 1.2 !!str tag, Chinese anchors & aliases (`&默认作者` / `*默认作者`),
+        //    explicit key (`? 中文说明\n: 值`), multiline flow plain scalar, single-pair flow mapping (`[作者: 张三]`), nested block sequence (`- - 项`)!
+        const mdComplexZh = [
+            "%YAML 1.2 # 标准 YAML 1.2 指令",
+            "--- # 技能头部开始",
+            'name: !!str 2027',
+            'description: "支持复杂合法中文 YAML 1.2 头部',
+            '第一行与零缩进续行"',
+            '"作者":"张三"',
+            "标签[中文]: 工具集合",
+            "元数据:",
+            "  默认维护者: &默认作者 李四",
+            "  审核人: *默认作者",
+            "  版本标记: !!str 1.0",
+            "  ? 显式中文键",
+            "  : 显式中文值",
+            "  嵌套列表:",
+            "    - - 子项一",
+            "      - 子项二",
+            "  流式配置: {",
+            "    简介: 第一行中文",
+            "      第二行续行,",
+            "    条目: [负责人: 王五]",
+            "  }",
+            'tags: ["2027", 中文头部]',
+            "... # 技能头部结束",
+            "## 何时使用",
+            "导入各种合法中文 YAML 1.2 头部",
+            "## 步骤",
+            "1. 解析标准 YAML 1.2",
+            "## 验证",
+            "成功导入",
+        ].join("\n");
+        const rComplex = await service.libraryImportSkillMd({ markdown: mdComplexZh });
+        assert.equal(rComplex.saved, true, `Complex valid Chinese YAML 1.2 header MUST import, got: ${rComplex.error}`);
+        const sComplex = await service.libraryGet("2027");
+        assert.equal(sComplex.id, "2027");
+        assert.equal(sComplex.description, "支持复杂合法中文 YAML 1.2 头部 第一行与零缩进续行");
+        assert.deepEqual(sComplex.tags, ["2027", "中文头部"]);
+
+        // 3. Invalid YAML 1.2 (undefined alias, mismatched tag type, non-string description) STILL rejected!
+        const badYamlCases = [
+            "---\nname: bad_alias\ndescription: *未定义别名\n---\n## 步骤\n1. x",
+            "---\nname: bad_bool_tag\ndescription: !!bool true\n---\n## 步骤\n1. x",
+            "---\nname: bad_int_tag\ndescription: !!int 123\n---\n## 步骤\n1. x",
+            "---\nname: 2028\ndescription: 纯数字未加引号名称\n---\n## 步骤\n1. x",
+        ];
+        for (const md of badYamlCases) {
+            const res = await service.libraryImportSkillMd({ markdown: md });
+            assert.equal(res.saved, false, `Invalid YAML 1.2 MUST be rejected:\n${md}`);
         }
     }],
 ];
