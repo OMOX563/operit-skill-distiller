@@ -48,14 +48,72 @@ async function persistStateTombstones(now) {
 }
 /** Current Space sync state for UI banners and skill_distill_status. */
 function getSpaceSyncStatus() {
-    if (runtime_js_1.ctx.spaceOverflowPaused && runtime_js_1.ctx.spaceOverflowInfo) {
-        return {
-            paused: true,
-            reason: "overflow",
-            ...runtime_js_1.ctx.spaceOverflowInfo,
-        };
+    const unsafeSkills = Array.isArray(runtime_js_1.ctx.spaceUnsafeSkills) ? runtime_js_1.ctx.spaceUnsafeSkills : [];
+    const paused = runtime_js_1.ctx.spaceOverflowPaused === true && Boolean(runtime_js_1.ctx.spaceOverflowInfo);
+    const unsafeMessage = unsafeSkills.length > 0
+        ? `以下 ${unsafeSkills.length} 个旧技能含敏感凭据，已保留在本机暂不跨设备同步：${unsafeSkills.slice(0, 5).map(item => `${item.id}（${item.areas.join("/")}）`).join("、")}${unsafeSkills.length > 5 ? " 等" : ""}。请清理凭据（修改正文/附件或删除）后自动恢复同步。`
+        : "";
+    if (!paused && unsafeSkills.length === 0)
+        return { paused: false };
+    const status = { paused };
+    if (paused && runtime_js_1.ctx.spaceOverflowInfo) {
+        status.reason = "overflow";
+        Object.assign(status, runtime_js_1.ctx.spaceOverflowInfo);
     }
-    return { paused: false };
+    if (unsafeSkills.length > 0) {
+        status.unsafeSkills = unsafeSkills.map(item => ({ id: item.id, areas: item.areas.slice(), blockers: item.blockers.slice() }));
+        status.unsafeMessage = unsafeMessage;
+        if (!status.message)
+            status.message = unsafeMessage;
+    }
+    return status;
+}
+function evaluateLibrarySyncSafety(library) {
+    const safeSkills = [];
+    const unsafeEntries = [];
+    for (const skill of library.skills) {
+        const check = (0, lint_js_1.inspectSkillSafety)(skill);
+        if (check.unsafe) {
+            unsafeEntries.push({
+                id: skill.id,
+                areas: check.areas,
+                blockers: check.blockers,
+            });
+        }
+        else {
+            safeSkills.push(skill);
+        }
+    }
+    return { safeSkills, unsafeEntries };
+}
+async function notifySpaceUnsafe(unsafeEntries) {
+    if (!Array.isArray(unsafeEntries) || unsafeEntries.length === 0) {
+        runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
+        return;
+    }
+    const key = unsafeEntries.map(item => `${item.id}:${item.areas.join(",")}`).sort().join("|");
+    if (key === runtime_js_1.ctx.spaceUnsafeNotifiedKey)
+        return;
+    runtime_js_1.ctx.spaceUnsafeNotifiedKey = key;
+    const title = "发现含凭据旧技能，已暂留本机";
+    const summary = unsafeEntries.slice(0, 5).map(item => `${item.id}（${item.areas.join("/")}）`).join("、");
+    const msg = `以下旧技能含认证凭据，已保留在本机暂不跨设备同步：${summary}${unsafeEntries.length > 5 ? " 等" : ""}。请在「经验沉淀技能库」清理凭据后自动恢复同步。`;
+    try {
+        if (typeof Tools.System?.sendNotification === "function") {
+            await Tools.System.sendNotification(msg, title);
+            return;
+        }
+    }
+    catch {
+        /* fallback to toast below */
+    }
+    try {
+        if (typeof Tools.System?.toast === "function")
+            await Tools.System.toast(`${title}：${msg}`);
+    }
+    catch {
+        /* notification is best-effort */
+    }
 }
 async function notifySpaceOverflow(info) {
     if (runtime_js_1.ctx.spaceOverflowNotified)
@@ -129,13 +187,42 @@ async function pushSpaceIfChanged(options = {}) {
         }
     }
     const cutoff = now - model_js_1.SPACE_TOMBSTONE_TTL_MS;
-    const doc = (0, model_js_1.buildSpaceDocument)(runtime_js_1.ctx.library, runtime_js_1.ctx.spaceTombstones, runtime_js_1.ctx.state.deviceId || "device", now);
+    // Pre-sync safety gate: inspect every skill's body, attachments, metadata, and history.
+    // Unsafe legacy skills stay strictly on this device and are never uploaded to Space.
+    const { safeSkills, unsafeEntries } = evaluateLibrarySyncSafety(runtime_js_1.ctx.library);
+    runtime_js_1.ctx.spaceUnsafeSkills = unsafeEntries;
+    const heldUnsafeIds = new Set(unsafeEntries.map(item => item.id));
+    if (unsafeEntries.length > 0) {
+        (0, logger_js_1.logWarn)("sync", "unsafe-held-local", {
+            count: unsafeEntries.length,
+            ids: unsafeEntries.slice(0, 8).map(item => `${item.id}(${item.areas.join("/")})`).join(","),
+        });
+        await notifySpaceUnsafe(unsafeEntries);
+    }
+    else {
+        runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
+    }
+    // If another device previously synced a clean copy of a skill whose local copy is unsafe,
+    // keep the clean remote copy in the Space doc rather than deleting or overwriting it.
+    const spaceSkills = safeSkills.slice();
+    const preservedRemoteCleanIds = new Set();
+    for (const id of heldUnsafeIds) {
+        const cleanRemote = runtime_js_1.ctx.remoteCleanSkills.get(id);
+        if (cleanRemote) {
+            spaceSkills.push(cleanRemote);
+            preservedRemoteCleanIds.add(id);
+        }
+    }
+    const doc = (0, model_js_1.buildSpaceDocument)({ version: runtime_js_1.ctx.library.version, skills: spaceSkills }, runtime_js_1.ctx.spaceTombstones, runtime_js_1.ctx.state.deviceId || "device", now);
+    if (!runtime_js_1.ctx.lastKnownSpaceSkillIds && doc.skills.length === 0 && doc.deleted.length === 0)
+        return;
     const signature = (0, model_js_1.spaceDocumentSignature)(doc, cutoff);
     if (signature === runtime_js_1.ctx.lastSpacePushedSig)
         return;
     const docIds = new Set(doc.skills.map(skill => skill.id));
     if (runtime_js_1.ctx.lastKnownSpaceSkillIds) {
-        const unexpected = (0, model_js_1.findUnexpectedDeletes)(runtime_js_1.ctx.lastKnownSpaceSkillIds, docIds, runtime_js_1.ctx.spaceTombstones);
+        const unexpected = (0, model_js_1.findUnexpectedDeletes)(runtime_js_1.ctx.lastKnownSpaceSkillIds, docIds, runtime_js_1.ctx.spaceTombstones)
+            .filter(id => !heldUnsafeIds.has(id));
         if (unexpected.length > 0) {
             (0, logger_js_1.logWarn)("sync", "push-blocked", {
                 reason: "unexpected delete without tombstone",
@@ -150,10 +237,20 @@ async function pushSpaceIfChanged(options = {}) {
         runtime_js_1.ctx.lastSpacePushedSig = signature;
         runtime_js_1.ctx.lastKnownSpaceSkillIds = docIds;
         runtime_js_1.ctx.spaceOverflowDropped = [];
+        const nextRemoteClean = new Map();
+        for (const skill of doc.skills)
+            nextRemoteClean.set(skill.id, skill);
+        runtime_js_1.ctx.remoteCleanSkills = nextRemoteClean;
         if (options.auto === true)
             runtime_js_1.ctx.recentAutoSpacePushes.push(now);
         await persistStateTombstones(now);
-        (0, logger_js_1.logInfo)("sync", "pushed", { skills: doc.skills.length, deleted: doc.deleted.length, bytes: signature.length });
+        (0, logger_js_1.logInfo)("sync", "pushed", {
+            skills: doc.skills.length,
+            deleted: doc.deleted.length,
+            heldUnsafe: heldUnsafeIds.size > 0 ? heldUnsafeIds.size : undefined,
+            preservedRemoteClean: preservedRemoteCleanIds.size > 0 ? preservedRemoteCleanIds.size : undefined,
+            bytes: signature.length,
+        });
     }
     catch (error) {
         await persistStateTombstones(now);
@@ -211,35 +308,9 @@ async function runSpaceSync() {
                         .filter(id => typeof id === "string" && (0, model_js_1.isValidSkillId)(id))));
                 }
             }
-            if (Array.isArray(rawRemoteIds) && rawRemoteIds.length > model_js_1.LIBRARY_MAX_SKILLS) {
-                const unionIds = new Set([...runtime_js_1.ctx.library.skills.map(s => s.id), ...rawRemoteIds]);
-                const total = unionIds.size;
-                const excess = total - model_js_1.LIBRARY_MAX_SKILLS;
-                const message = `共享空间已有 ${rawRemoteIds.length} 条技能（合并后共 ${total} 条），超过上限 ${model_js_1.LIBRARY_MAX_SKILLS} 条（超出 ${excess} 条）。已保留本机原有技能并暂停覆盖共享空间，请先整理至 ${model_js_1.LIBRARY_MAX_SKILLS} 条以内后再同步。`;
-                runtime_js_1.ctx.spaceReadFailed = false;
-                runtime_js_1.ctx.lastKnownSpaceSkillIds = new Set(rawRemoteIds);
-                runtime_js_1.ctx.spaceOverflowPaused = true;
-                runtime_js_1.ctx.spaceOverflowInfo = {
-                    total,
-                    limit: model_js_1.LIBRARY_MAX_SKILLS,
-                    excess,
-                    localCount: runtime_js_1.ctx.library.skills.length,
-                    remoteCount: rawRemoteIds.length,
-                    message,
-                };
-                (0, logger_js_1.logWarn)("sync", "overflow-paused", {
-                    total,
-                    limit: model_js_1.LIBRARY_MAX_SKILLS,
-                    excess,
-                    local: runtime_js_1.ctx.library.skills.length,
-                    remote: rawRemoteIds.length,
-                });
-                await persistStateTombstones(now);
-                await notifySpaceOverflow(runtime_js_1.ctx.spaceOverflowInfo);
-                runtime_js_1.ctx.lastSpaceSyncAt = now;
-                return;
-            }
-            remote = (0, model_js_1.normalizeSpaceDocument)(parsed);
+            // Parse all remote skills without truncating at 40 so overflow detection and
+            // same-id remote-to-local merging work even if the shared file itself exceeds 40.
+            remote = (0, model_js_1.normalizeSpaceDocument)(parsed, { preserveAll: true });
             if (!remote) {
                 runtime_js_1.ctx.spaceReadFailed = true;
                 runtime_js_1.ctx.lastSpaceSyncAt = now;
@@ -272,13 +343,41 @@ async function runSpaceSync() {
         return;
     }
     runtime_js_1.ctx.spaceReadFailed = false;
+    // Track which remote skills are clean so holding a locally unsafe copy never deletes a clean remote copy.
+    const nextRemoteClean = new Map();
+    let remoteHasUnsafe = false;
+    if (remote) {
+        for (const skill of remote.skills) {
+            if ((0, lint_js_1.inspectSkillSafety)(skill).unsafe)
+                remoteHasUnsafe = true;
+            else
+                nextRemoteClean.set(skill.id, skill);
+        }
+    }
+    runtime_js_1.ctx.remoteCleanSkills = nextRemoteClean;
     const merged = (0, model_js_1.mergeSpaceLibrary)(runtime_js_1.ctx.library, remote, runtime_js_1.ctx.state.deviceId || "device", now, runtime_js_1.ctx.spaceTombstones);
     runtime_js_1.ctx.spaceTombstones = merged.tombstones;
     runtime_js_1.ctx.lastKnownSpaceSkillIds = remote ? new Set(rawRemoteIds ?? remote.skills.map(skill => skill.id)) : null;
     runtime_js_1.ctx.spaceOverflowDropped = [];
     if (merged.overflow) {
+        if (merged.localChanged) {
+            runtime_js_1.ctx.library = merged.library;
+            const json = JSON.stringify(runtime_js_1.ctx.library);
+            await runtime_js_1.ctx.store.edit(preferences => {
+                preferences.set("library", runtime_js_1.ctx.library);
+            });
+            runtime_js_1.ctx.lastSavedLibraryJson = json;
+            runtime_js_1.ctx.catalogLogged = false;
+            (0, logger_js_1.logInfo)("sync", "overflow-merged-existing", { skills: runtime_js_1.ctx.library.skills.length });
+        }
+        const { unsafeEntries } = evaluateLibrarySyncSafety(runtime_js_1.ctx.library);
+        runtime_js_1.ctx.spaceUnsafeSkills = unsafeEntries;
+        if (unsafeEntries.length > 0)
+            await notifySpaceUnsafe(unsafeEntries);
+        else
+            runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
         const excess = merged.overflowTotal - merged.overflowLimit;
-        const message = `多设备合并后共 ${merged.overflowTotal} 条技能，超过上限 ${merged.overflowLimit} 条（超出 ${excess} 条）。已保留本机原有技能并暂停覆盖共享空间，请在「经验沉淀技能库」删除或合并至少 ${excess} 条后再同步。`;
+        const message = `多设备合并后共 ${merged.overflowTotal} 条技能，超过上限 ${merged.overflowLimit} 条（超出 ${excess} 条）。已保留本机原有技能（并同步同名技能最新内容），暂停覆盖共享空间，请在「经验沉淀技能库」删除或合并至少 ${excess} 条后再同步。`;
         runtime_js_1.ctx.spaceOverflowPaused = true;
         runtime_js_1.ctx.spaceOverflowInfo = {
             total: merged.overflowTotal,
@@ -303,7 +402,7 @@ async function runSpaceSync() {
     runtime_js_1.ctx.spaceOverflowPaused = false;
     runtime_js_1.ctx.spaceOverflowInfo = null;
     runtime_js_1.ctx.spaceOverflowNotified = false;
-    runtime_js_1.ctx.lastSpacePushedSig = remote && !remoteScrubbed ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
+    runtime_js_1.ctx.lastSpacePushedSig = remote && !remoteScrubbed && !remoteHasUnsafe ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
     if (merged.localChanged) {
         runtime_js_1.ctx.library = merged.library;
         const json = JSON.stringify(runtime_js_1.ctx.library);
@@ -314,8 +413,14 @@ async function runSpaceSync() {
         runtime_js_1.ctx.catalogLogged = false;
         (0, logger_js_1.logInfo)("sync", "pulled", { pulled: merged.pulled.length, removed: merged.removed.length, skills: runtime_js_1.ctx.library.skills.length });
     }
+    const { unsafeEntries } = evaluateLibrarySyncSafety(runtime_js_1.ctx.library);
+    runtime_js_1.ctx.spaceUnsafeSkills = unsafeEntries;
+    if (unsafeEntries.length > 0)
+        await notifySpaceUnsafe(unsafeEntries);
+    else
+        runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
     await persistStateTombstones(now);
-    if (merged.spaceOutdated || remoteScrubbed)
+    if (merged.spaceOutdated || remoteScrubbed || remoteHasUnsafe)
         await pushSpaceIfChanged({ auto: true });
     runtime_js_1.ctx.lastSpaceSyncAt = now;
 }

@@ -162,7 +162,7 @@ function status(options = {}) {
             skipObject[key] = runtime_js_1.ctx.skipStats.get(key) ?? 0;
         const snapshot = { config, active, recent, skipStats: skipObject, now: Date.now() };
         const syncState = (0, sync_js_1.getSpaceSyncStatus)();
-        if (syncState.paused)
+        if (syncState.paused || (Array.isArray(syncState.unsafeSkills) && syncState.unsafeSkills.length > 0))
             snapshot.spaceSync = syncState;
         if (options.includeLogs === true) {
             const limit = Math.min(MAX_LOG_LIMIT, Math.max(1, Math.trunc(typeof options.logLimit === "number" && Number.isFinite(options.logLimit) ? options.logLimit : 50)));

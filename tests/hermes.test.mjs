@@ -932,4 +932,93 @@ export const hermesTests = [
         assert.equal(hugeRes.paused, true);
         assert.equal(spaceWrites, writesBeforeHuge, "Remote >40 Space file must NEVER be truncated/overwritten");
     }],
+
+    ["SYNC-04: Overflow pause merges newer same-id remote edits BEFORE local disable/archive/file-edit so resuming sync never clobbers other devices", async () => {
+        const makeSkill = (id, updatedAt, content, extra = {}) => ({
+            id,
+            description: `技能 ${id}`,
+            content,
+            enabled: true,
+            createdAt: 1000,
+            updatedAt,
+            version: 1,
+            category: "",
+            tags: [],
+            triggers: [],
+            platforms: [],
+            requiresTools: [],
+            files: [],
+            archived: false,
+            history: [],
+            ...extra,
+        });
+
+        // Device A has 25 skills including stale `shared_skill` (updatedAt=2000, content="old A")
+        // Device B has 20 skills including newer `shared_skill` (updatedAt=future+60s, content="NEW B") + 19 remote-only -> union = 44 > 40
+        const futureTs = Date.now() + 60000;
+        const localSkills = [
+            makeSkill("shared_skill", 2000, "## 何时使用\n旧版 A\n## 步骤\n1. old A\n## 验证\n通过"),
+            ...Array.from({ length: 24 }, (_, i) => makeSkill(`loc_${String(i + 1).padStart(2, "0")}`, 2000 + i, "## 何时使用\nx\n## 步骤\n1. x\n## 验证\nx")),
+        ];
+        const remoteSkills = [
+            makeSkill("shared_skill", futureTs, "## 何时使用\n新版 B\n## 步骤\n1. NEW B from Device B\n## 验证\n通过", { version: 3 }),
+            ...Array.from({ length: 19 }, (_, i) => makeSkill(`rem_${String(i + 1).padStart(2, "0")}`, 5000 + i, "## 何时使用\ny\n## 步骤\n1. y\n## 验证\ny")),
+        ];
+        let spaceFile = JSON.stringify({
+            version: 1,
+            updatedAt: futureTs,
+            deviceId: "dev-B",
+            deleted: [],
+            skills: remoteSkills,
+        });
+        let spaceWrites = 0;
+
+        createMockHost(null, { version: 3, skills: localSkills });
+        globalThis.ToolPkg.getSpaceDataDir = () => "/space_ovf_merge";
+        globalThis.Tools.Files = {
+            exists: async () => ({ exists: true }),
+            read: async () => ({ content: spaceFile }),
+            write: async (_p, content) => {
+                spaceWrites += 1;
+                spaceFile = content;
+                return { ok: true };
+            },
+        };
+        service.resetForTests();
+
+        // While overflow-paused (44 > 40), disable & archive & attach file on `shared_skill`
+        assert.equal((await service.librarySetEnabled("shared_skill", false)).ok, true);
+        assert.equal((await service.libraryArchive("shared_skill", true)).ok, true);
+        assert.equal((await service.libraryFileWrite({
+            name: "shared_skill",
+            path: "references/note.md",
+            content: "Device A note",
+        })).saved, true);
+
+        // Overflow protection MUST still hold: 0 Space writes, still 25 local skills (none dropped, none added)
+        assert.equal(spaceWrites, 0, "Space must remain untouched during overflow pause");
+        const localDuringPause = await service.libraryList();
+        assert.equal(localDuringPause.length, 25);
+
+        // Local `shared_skill` must already hold Device B's NEW B content + Device A's disable/archive/file edits!
+        const sharedLocal = await service.libraryGet("shared_skill");
+        assert.ok(sharedLocal.content.includes("NEW B from Device B"), "Same-id newer remote content must be merged before local mutation");
+        assert.equal(sharedLocal.enabled, false);
+        assert.equal(sharedLocal.archived, true);
+        assert.equal(sharedLocal.files.length, 1);
+        assert.ok(sharedLocal.updatedAt > futureTs, "Monotonic updatedAt must stay strictly newer than remote clock-skew timestamp");
+
+        // Delete 4 local skills -> union drops 44 -> 40 -> sync auto-resumes!
+        for (let i = 1; i <= 4; i++)
+            await service.libraryDelete(`loc_${String(i).padStart(2, "0")}`);
+        assert.equal(spaceWrites, 1, "Sync must resume automatically once union drops to 40");
+
+        const finalSpace = JSON.parse(spaceFile);
+        assert.equal(finalSpace.skills.length, 40);
+        const syncedShared = finalSpace.skills.find(s => s.id === "shared_skill");
+        assert.ok(syncedShared.content.includes("NEW B from Device B"), "Resumed sync must preserve Device B's newer content");
+        assert.equal(syncedShared.enabled, false, "Resumed sync must preserve Device A's disable state");
+        assert.equal(syncedShared.archived, true, "Resumed sync must preserve Device A's archive state");
+        assert.equal(syncedShared.files.length, 1, "Resumed sync must preserve Device A's attachment");
+    }],
 ];

@@ -504,4 +504,151 @@ export const securityTests = [
         assert.deepEqual(lint.scanSecrets("**password**: **<你的密码>**"), []);
         assert.deepEqual(lint.scanSecrets("Basic HTTP2 authentication guide"), []);
     }],
+
+    ["SEC-14: Pre-sync safety gate holds unsafe old skills (body/attachment/history) local-only, prompts cleanup, and strips unsafe history on edit", async () => {
+        let spaceFile = null;
+        let spaceWrites = 0;
+        const notifications = [];
+        const persisted = new Map();
+        persisted.set("library", {
+            version: 3,
+            skills: [
+                {
+                    id: "clean_ok",
+                    description: "正常技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+                {
+                    id: "old_body",
+                    description: "旧技能正文含凭据",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 使用 Basic dXNlcjpwYXNzMTIz 登录\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+                {
+                    id: "old_attach",
+                    description: "旧技能附件含凭据",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 运行脚本\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                    files: [{ path: "scripts/auth.sh", content: 'curl -H "Authorization: Bearer secret_attach_999" https://api.example.com' }],
+                },
+                {
+                    id: "old_hist",
+                    description: "旧技能历史含凭据",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 使用 <你的 token>\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 2000,
+                    version: 2,
+                    history: [{
+                        version: 1,
+                        description: "旧版本",
+                        content: "## 何时使用\n测试\n## 步骤\n1. password=`old_hist_secret_777`\n## 验证\n通过",
+                        at: 1000,
+                    }],
+                },
+            ],
+        });
+        globalThis.ToolPkg = {
+            getLocalDataDir: () => "/local",
+            getSpaceDataDir: () => "/space_sec14",
+            callDependency: async () => ({ agents: [] }),
+        };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            Files: {
+                exists: async () => ({ exists: spaceFile !== null }),
+                read: async () => ({ content: spaceFile ?? "" }),
+                write: async (_p, content) => {
+                    spaceWrites += 1;
+                    spaceFile = content;
+                    return { ok: true };
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: {
+                getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec14" }),
+                sendNotification: async (msg, title) => notifications.push({ title, msg }),
+                toast: async () => {},
+            },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+
+        // 1. Initial sync: ONLY clean_ok is pushed to Space; all 3 unsafe skills stay local-only & user is notified
+        const syncRes = await service.syncLibraryFromSpace();
+        assert.equal(spaceWrites, 1);
+        const spaceDoc1 = JSON.parse(spaceFile);
+        assert.deepEqual(spaceDoc1.skills.map(s => s.id), ["clean_ok"]);
+        assert.ok(!spaceFile.includes("dXNlcjpwYXNzMTIz"));
+        assert.ok(!spaceFile.includes("secret_attach_999"));
+        assert.ok(!spaceFile.includes("old_hist_secret_777"));
+        assert.equal(notifications.length, 1);
+        assert.ok(Array.isArray(syncRes.unsafeSkills) && syncRes.unsafeSkills.length === 3);
+        const areaById = Object.fromEntries(syncRes.unsafeSkills.map(item => [item.id, item.areas]));
+        assert.deepEqual(areaById.old_body, ["正文"]);
+        assert.deepEqual(areaById.old_attach, ["附件"]);
+        assert.deepEqual(areaById.old_hist, ["历史"]);
+
+        // Status surfaces spaceSync.unsafeSkills; catalog hides legacy unsafe-body skill from other chats
+        const st1 = await service.status();
+        assert.equal(st1.spaceSync?.unsafeSkills?.length, 3);
+        const catalog = await service.getLibraryCatalog({});
+        assert.ok(catalog.includes("clean_ok"));
+        assert.ok(!catalog.includes("old_body"));
+
+        // Re-sync after restart must be idempotent (0 extra writes)
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        assert.equal(spaceWrites, 1, "Idempotent sync with held unsafe skills must perform 0 extra writes");
+
+        // 2. Patch old_body to remove Basic credential -> old unsafe version MUST NOT enter history, and old_body syncs cleanly!
+        const patched = await service.libraryPatch({
+            name: "old_body",
+            old: "Basic dXNlcjpwYXNzMTIz",
+            new: "Basic <你的凭据>",
+        });
+        assert.equal(patched.saved, true);
+        const cleanBodySkill = await service.libraryGet("old_body");
+        assert.equal(cleanBodySkill.history.length, 0, "Unsafe old body must NOT be archived into history");
+        assert.ok(!JSON.stringify(cleanBodySkill).includes("dXNlcjpwYXNzMTIz"));
+        assert.ok(!spaceFile.includes("dXNlcjpwYXNzMTIz"));
+        assert.ok(JSON.parse(spaceFile).skills.some(s => s.id === "old_body"), "Cleaned old_body must now sync to Space");
+
+        // 3. Delete unsafe attachment on old_attach -> old_attach now syncs cleanly!
+        const delAtt = await service.libraryFileDelete({ name: "old_attach", path: "scripts/auth.sh" });
+        assert.equal(delAtt.saved, true);
+        assert.ok(!spaceFile.includes("secret_attach_999"));
+        assert.ok(JSON.parse(spaceFile).skills.some(s => s.id === "old_attach"));
+
+        // 4. Re-save old_hist (body already clean) -> prunes unsafe history snapshot and syncs cleanly!
+        const resaved = await service.librarySave({
+            name: "old_hist",
+            description: "旧技能历史含凭据",
+            content: "## 何时使用\n测试\n## 步骤\n1. 使用 <你的 token>\n## 验证\n通过",
+        });
+        assert.equal(resaved.saved, true);
+        const cleanHistSkill = await service.libraryGet("old_hist");
+        assert.equal(cleanHistSkill.history.length, 0, "Unsafe old history snapshot must be pruned on save");
+        assert.ok(!spaceFile.includes("old_hist_secret_777"));
+        assert.equal(JSON.parse(spaceFile).skills.length, 4);
+        const stFinal = await service.status();
+        assert.equal(stFinal.spaceSync, undefined);
+    }],
 ];

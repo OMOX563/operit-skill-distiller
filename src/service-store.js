@@ -273,6 +273,9 @@ function syncLibraryFromSpace() {
         if (syncState.paused) {
             return { ok: false, paused: true, warning: syncState.message, sync: syncState, skills: requireLibrary().skills.length };
         }
+        if (Array.isArray(syncState.unsafeSkills) && syncState.unsafeSkills.length > 0) {
+            return { ok: true, warning: syncState.unsafeMessage, unsafeSkills: syncState.unsafeSkills, sync: syncState, skills: requireLibrary().skills.length };
+        }
         return { ok: true, skills: requireLibrary().skills.length };
     });
 }

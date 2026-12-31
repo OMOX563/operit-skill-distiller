@@ -33,6 +33,8 @@ function Screen(ctx) {
     const [confirmDeleteId, setConfirmDeleteId] = ctx.useState("sd.library.confirmDelete", "");
     const [busyId, setBusyId] = ctx.useState("sd.library.busy", "");
     const [syncWarning, setSyncWarning] = ctx.useState("sd.library.syncWarning", "");
+    const [unsafeWarning, setUnsafeWarning] = ctx.useState("sd.library.unsafeWarning", "");
+    const [unsafeIds, setUnsafeIds] = ctx.useState("sd.library.unsafeIds", []);
     async function reload(force = false, refreshDetail = true) {
         if (loading || (loaded && !force))
             return;
@@ -43,9 +45,13 @@ function Screen(ctx) {
             try {
                 const syncState = await callMain({ action: "sync_status" });
                 setSyncWarning(syncState && syncState.paused && typeof syncState.message === "string" ? syncState.message : "");
+                setUnsafeWarning(syncState && typeof syncState.unsafeMessage === "string" ? syncState.unsafeMessage : "");
+                setUnsafeIds(syncState && Array.isArray(syncState.unsafeSkills) ? syncState.unsafeSkills.map(item => item.id) : []);
             }
             catch {
                 setSyncWarning("");
+                setUnsafeWarning("");
+                setUnsafeIds([]);
             }
             if (refreshDetail && detail) {
                 const fresh = await callMain({ action: "library_get", id: detail.id });
@@ -197,6 +203,8 @@ function Screen(ctx) {
             metaParts.push("已停用（不再自动注入）");
         if (skill.suspicious)
             metaParts.push("可疑：失败次数≥成功");
+        if (Array.isArray(unsafeIds) && unsafeIds.includes(skill.id))
+            metaParts.push("含凭据·仅本机");
         return UI.Card({
             key: `sd-skill-${skill.id}`,
             containerColor: colors.surface,
@@ -284,6 +292,14 @@ function Screen(ctx) {
                 UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
                     UI.Text({ text: "多设备同步已暂停（超出 40 条上限）", style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
                     UI.Text({ text: syncWarning, style: "bodySmall", color: colors.onErrorContainer }),
+                ]),
+            ]));
+        }
+        if (unsafeWarning) {
+            items.push(UI.Card({ key: "sd-unsafe-warning", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
+                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
+                    UI.Text({ text: "含凭据旧技能已暂留本机（未跨设备同步）", style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
+                    UI.Text({ text: unsafeWarning, style: "bodySmall", color: colors.onErrorContainer }),
                 ]),
             ]));
         }

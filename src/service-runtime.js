@@ -39,6 +39,9 @@ const ctx = {
     spaceOverflowPaused: false,
     spaceOverflowInfo: null,
     spaceOverflowNotified: false,
+    spaceUnsafeSkills: [],
+    spaceUnsafeNotifiedKey: "",
+    remoteCleanSkills: new Map(),
     recentAutoSpacePushes: [],
     spaceAutoPushPausedUntil: 0,
     catalogLogged: false,
@@ -135,6 +138,9 @@ function resetRuntime() {
     ctx.spaceOverflowPaused = false;
     ctx.spaceOverflowInfo = null;
     ctx.spaceOverflowNotified = false;
+    ctx.spaceUnsafeSkills = [];
+    ctx.spaceUnsafeNotifiedKey = "";
+    ctx.remoteCleanSkills = new Map();
     ctx.recentAutoSpacePushes = [];
     ctx.spaceAutoPushPausedUntil = 0;
     ctx.catalogLogged = false;

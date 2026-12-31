@@ -58,6 +58,15 @@ function cloneSkill(skill) {
 function getLibraryCatalog(catalogInput = {}) {
     const build = () => {
         const current = (0, store_js_1.requireLibrary)();
+        // Never inject legacy skills whose description/metadata/body contain secrets or
+        // prompt-injection into other conversations' system prompts; keep them editable locally.
+        const safeCatalogLibrary = {
+            version: current.version,
+            skills: current.skills.filter(skill => {
+                const check = (0, lint_js_1.inspectSkillSafety)(skill);
+                return !check.metaUnsafe && !check.descUnsafe && !check.bodyUnsafe;
+            }),
+        };
         const availableTools = (0, traces_js_1.toolNamesFrom)(catalogInput.availableTools);
         const recentTools = (0, traces_js_1.getRecentToolNames)(catalogInput.chatId);
         const catalogCtx = {
@@ -69,7 +78,7 @@ function getLibraryCatalog(catalogInput = {}) {
             recentTools,
             now: typeof catalogInput.now === "number" ? catalogInput.now : Date.now(),
         };
-        const text = (0, model_js_1.buildSkillCatalog)(current, catalogCtx);
+        const text = (0, model_js_1.buildSkillCatalog)(safeCatalogLibrary, catalogCtx);
         if (!runtime_js_1.ctx.catalogLogged && text) {
             runtime_js_1.ctx.catalogLogged = true;
             (0, logger_js_1.logInfo)("library", "catalog", {
@@ -306,9 +315,35 @@ function prepareText(input, maxContentChars) {
     const triggers = (0, model_js_1.sanitizeTriggers)(input.triggers);
     return { description, content, category, tags, triggers };
 }
+function nextSkillTimestamp(skill, now = Date.now()) {
+    const prev = typeof skill?.updatedAt === "number" && Number.isFinite(skill.updatedAt) ? skill.updatedAt : 0;
+    return Math.max(now, prev + 1);
+}
+function isSnapshotSafe(description, content) {
+    const text = `${typeof description === "string" ? description : ""}\n${typeof content === "string" ? content : ""}`;
+    if (!text.trim())
+        return true;
+    return (0, lint_js_1.scanSecrets)(text).length === 0 && (0, lint_js_1.scanInjection)(text).length === 0;
+}
+function pruneUnsafeHistory(skill) {
+    if (!Array.isArray(skill?.history) || skill.history.length === 0)
+        return 0;
+    const before = skill.history.length;
+    skill.history = skill.history.filter(snap => snap && isSnapshotSafe(snap.description, snap.content));
+    const removed = before - skill.history.length;
+    if (removed > 0)
+        (0, logger_js_1.logInfo)("library", "history-pruned-unsafe", { id: skill.id, removed });
+    return removed;
+}
 function pushHistory(skill, maxHistory) {
+    pruneUnsafeHistory(skill);
     if (maxHistory <= 0) {
         skill.history = [];
+        return;
+    }
+    if (!isSnapshotSafe(skill.description, skill.content)) {
+        (0, logger_js_1.logInfo)("library", "history-skipped-unsafe", { id: skill.id, version: skill.version });
+        skill.history = skill.history.slice(-maxHistory);
         return;
     }
     const snapshot = {
@@ -415,6 +450,7 @@ function librarySave(input) {
             const nextPlatforms = platformsInput !== undefined ? platformsInput : existing.platforms;
             const nextTools = toolsInput !== undefined ? toolsInput : existing.requiresTools;
             const existingTriggers = Array.isArray(existing.triggers) ? existing.triggers : [];
+            const prunedHistory = pruneUnsafeHistory(existing);
             const unchanged = existing.content === content
                 && existing.description === description
                 && existing.category === nextCategory
@@ -423,12 +459,14 @@ function librarySave(input) {
                 && existing.platforms.join("\u0001") === nextPlatforms.join("\u0001")
                 && existing.requiresTools.join("\u0001") === nextTools.join("\u0001");
             if (unchanged) {
-                const outcome = { id: existing.id, action: "unchanged", version: existing.version, description: existing.description };
+                if (prunedHistory > 0)
+                    existing.updatedAt = nextSkillTimestamp(existing, now);
+                const outcome = { id: existing.id, action: prunedHistory > 0 ? "updated" : "unchanged", version: existing.version, description: existing.description };
                 await recordSkillOutcome(originChatId, outcome);
                 await (0, store_js_1.persistIfChanged)();
                 await (0, store_js_1.persistLibraryIfChanged)();
-                (0, logger_js_1.logInfo)("library", "saved", { ...saveFields, action: "unchanged", mode: "save", version: existing.version });
-                return { saved: true, id: existing.id, action: "unchanged", mode: "save", version: existing.version, description: existing.description, chars: content.length, ...meta };
+                (0, logger_js_1.logInfo)("library", "saved", { ...saveFields, action: outcome.action, mode: "save", version: existing.version });
+                return { saved: true, id: existing.id, action: outcome.action, mode: "save", version: existing.version, description: existing.description, chars: content.length, ...meta };
             }
             pushHistory(existing, config.maxHistory);
             existing.description = description;
@@ -439,7 +477,7 @@ function librarySave(input) {
             existing.platforms = nextPlatforms;
             existing.requiresTools = nextTools;
             existing.version += 1;
-            existing.updatedAt = now;
+            existing.updatedAt = nextSkillTimestamp(existing, now);
             (0, model_js_1.pruneHistoryBudget)(current);
             const outcome = { id: existing.id, action: "updated", version: existing.version, description: existing.description };
             await recordSkillOutcome(originChatId, outcome);
@@ -571,17 +609,20 @@ function libraryPatch(input) {
             return { saved: false, error: lintError(lint), blockers: lint.blockers };
         }
         const meta = { warnings: lint.warnings, similarity: lint.similarity };
+        const prunedHistory = pruneUnsafeHistory(existing);
         if (existing.content === nextContent && existing.description === description
             && existing.category === category && existing.tags.join("\u0001") === tags.join("\u0001")
             && existingTriggers.join("\u0001") === triggers.join("\u0001")
             && existing.platforms.join("\u0001") === platforms.join("\u0001")
             && existing.requiresTools.join("\u0001") === requiresTools.join("\u0001")) {
-            const outcome = { id: existing.id, action: "unchanged", version: existing.version, description: existing.description };
+            if (prunedHistory > 0)
+                existing.updatedAt = nextSkillTimestamp(existing);
+            const outcome = { id: existing.id, action: prunedHistory > 0 ? "updated" : "unchanged", version: existing.version, description: existing.description };
             await recordSkillOutcome(originChatId, outcome);
             await (0, store_js_1.persistIfChanged)();
             await (0, store_js_1.persistLibraryIfChanged)();
-            (0, logger_js_1.logInfo)("library", "saved", { id: nameRaw, action: "unchanged", mode: "patch", version: existing.version, chat: originChatId });
-            return { saved: true, id: existing.id, action: "unchanged", mode: "patch", version: existing.version, description: existing.description, chars: nextContent.length, ...meta };
+            (0, logger_js_1.logInfo)("library", "saved", { id: nameRaw, action: outcome.action, mode: "patch", version: existing.version, chat: originChatId });
+            return { saved: true, id: existing.id, action: outcome.action, mode: "patch", version: existing.version, description: existing.description, chars: nextContent.length, ...meta };
         }
         pushHistory(existing, config.maxHistory);
         existing.content = nextContent;
@@ -592,7 +633,7 @@ function libraryPatch(input) {
         existing.platforms = platforms;
         existing.requiresTools = requiresTools;
         existing.version += 1;
-        existing.updatedAt = Date.now();
+        existing.updatedAt = nextSkillTimestamp(existing);
         (0, model_js_1.pruneHistoryBudget)(current);
         const outcome = { id: existing.id, action: "updated", version: existing.version, description: existing.description };
         await recordSkillOutcome(originChatId, outcome);
@@ -659,8 +700,9 @@ function libraryFileWrite(input) {
         }
         const nextFiles = [...others, { path: pathRaw, content }].sort((left, right) => left.path.localeCompare(right.path));
         existing.files = nextFiles;
+        pruneUnsafeHistory(existing);
         existing.version += 1;
-        existing.updatedAt = Date.now();
+        existing.updatedAt = nextSkillTimestamp(existing);
         await recordSkillOutcome(originChatId || undefined, { id: existing.id, action: "updated", version: existing.version, description: existing.description });
         await (0, store_js_1.persistLibraryIfChanged)();
         await (0, store_js_1.persistIfChanged)();
@@ -685,8 +727,9 @@ function libraryFileDelete(input) {
         if (index < 0)
             return { saved: false, error: `附件不存在：${pathRaw}` };
         existing.files.splice(index, 1);
+        pruneUnsafeHistory(existing);
         existing.version += 1;
-        existing.updatedAt = Date.now();
+        existing.updatedAt = nextSkillTimestamp(existing);
         await recordSkillOutcome(originChatId, { id: existing.id, action: "updated", version: existing.version, description: existing.description });
         await (0, store_js_1.persistLibraryIfChanged)();
         await (0, store_js_1.persistIfChanged)();
@@ -731,7 +774,7 @@ function libraryRestore(input) {
         existing.content = snapshot.content;
         existing.description = snapshot.description;
         existing.version += 1;
-        existing.updatedAt = Date.now();
+        existing.updatedAt = nextSkillTimestamp(existing);
         (0, model_js_1.pruneHistoryBudget)(current);
         await recordSkillOutcome(originChatId, { id: existing.id, action: "updated", version: existing.version, description: existing.description });
         await (0, store_js_1.persistLibraryIfChanged)();
@@ -753,7 +796,7 @@ function librarySetEnabled(idInput, enabled) {
         const next = enabled === true;
         if (skill.enabled !== next) {
             skill.enabled = next;
-            skill.updatedAt = Date.now();
+            skill.updatedAt = nextSkillTimestamp(skill);
             await (0, store_js_1.persistLibraryIfChanged)();
             (0, logger_js_1.logInfo)("library", "toggle", { id, enabled: next });
         }
@@ -774,7 +817,7 @@ function libraryArchive(idInput, archived, originChatIdInput) {
         const next = archived === true;
         if (skill.archived !== next) {
             skill.archived = next;
-            skill.updatedAt = Date.now();
+            skill.updatedAt = nextSkillTimestamp(skill);
             if (next && originChatId) {
                 await recordSkillOutcome(originChatId, { id: skill.id, action: "archived", version: skill.version, description: skill.description });
                 await (0, store_js_1.persistIfChanged)();

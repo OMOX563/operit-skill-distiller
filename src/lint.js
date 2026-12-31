@@ -16,6 +16,7 @@ exports.tokenSet = tokenSet;
 exports.jaccard = jaccard;
 exports.lintSkill = lintSkill;
 exports.lintMetadata = lintMetadata;
+exports.inspectSkillSafety = inspectSkillSafety;
 exports.formatLintFeedback = formatLintFeedback;
 const model_js_1 = require("./model.js");
 // Only complete placeholders are allowed: angle/quoted-shaped wildcards, a
@@ -703,6 +704,70 @@ function lintMetadata(input) {
             blockers.push(`${field.label}：${hit}`);
     }
     return Array.from(new Set(blockers));
+}
+/**
+ * Deep safety inspection across an entire persisted skill (metadata, description,
+ * body, attachments, and every history snapshot). Used before cross-device Space
+ * sync, history archiving, and system-prompt catalog injection so legacy skills
+ * carrying credentials stay local-only until cleaned.
+ */
+function inspectSkillSafety(skill) {
+    if (!skill || typeof skill !== "object") {
+        return {
+            unsafe: false,
+            metaUnsafe: false,
+            descUnsafe: false,
+            bodyUnsafe: false,
+            filesUnsafe: false,
+            historyUnsafe: false,
+            areas: [],
+            blockers: [],
+        };
+    }
+    const metaBlockers = lintMetadata(skill);
+    const descText = typeof skill.description === "string" ? skill.description : "";
+    const bodyText = typeof skill.content === "string" ? skill.content : "";
+    const descBlockers = descText ? [...scanSecrets(descText), ...scanInjection(descText)] : [];
+    const bodyBlockers = bodyText ? [...scanSecrets(bodyText), ...scanInjection(bodyText)] : [];
+    const filesBlockers = [];
+    if (Array.isArray(skill.files)) {
+        for (const file of skill.files) {
+            if (!file || typeof file.content !== "string" || !file.content)
+                continue;
+            filesBlockers.push(...scanSecrets(file.content), ...scanInjection(file.content));
+        }
+    }
+    const historyBlockers = [];
+    if (Array.isArray(skill.history)) {
+        for (const snap of skill.history) {
+            if (!snap || typeof snap !== "object")
+                continue;
+            const snapText = `${typeof snap.description === "string" ? snap.description : ""}\n${typeof snap.content === "string" ? snap.content : ""}`;
+            if (!snapText.trim())
+                continue;
+            historyBlockers.push(...scanSecrets(snapText), ...scanInjection(snapText));
+        }
+    }
+    const areas = [];
+    if (descBlockers.length > 0 || bodyBlockers.length > 0)
+        areas.push("正文");
+    if (filesBlockers.length > 0)
+        areas.push("附件");
+    if (historyBlockers.length > 0)
+        areas.push("历史");
+    if (metaBlockers.length > 0)
+        areas.push("元数据");
+    const blockers = Array.from(new Set([...metaBlockers, ...descBlockers, ...bodyBlockers, ...filesBlockers, ...historyBlockers]));
+    return {
+        unsafe: blockers.length > 0,
+        metaUnsafe: metaBlockers.length > 0,
+        descUnsafe: descBlockers.length > 0,
+        bodyUnsafe: bodyBlockers.length > 0,
+        filesUnsafe: filesBlockers.length > 0,
+        historyUnsafe: historyBlockers.length > 0,
+        areas,
+        blockers,
+    };
 }
 /** Runs blockers + advisory warnings on a candidate skill. */
 function lintSkill(input) {

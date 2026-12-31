@@ -1219,11 +1219,24 @@ function spaceDocumentSignature(doc, minTombstoneAt = 0) {
     return JSON.stringify({ deleted, skills });
 }
 /** Validates a space document read from disk; returns null when unreadable/corrupt. */
-function normalizeSpaceDocument(value) {
+function normalizeSpaceDocument(value, options = {}) {
     if (value === null || typeof value !== "object" || Array.isArray(value))
         return null;
     const input = value;
-    const library = normalizeLibrary({ version: exports.LIBRARY_VERSION, skills: input.skills });
+    const rawSkills = Array.isArray(input.skills) ? input.skills : [];
+    const preserveAll = options.preserveAll === true;
+    const library = emptyLibrary();
+    for (const item of rawSkills) {
+        const skill = normalizeSkill(item);
+        if (!skill)
+            continue;
+        if (library.skills.some(existing => existing.id === skill.id))
+            continue;
+        library.skills.push(skill);
+        if (!preserveAll && library.skills.length >= exports.LIBRARY_MAX_SKILLS)
+            break;
+    }
+    pruneHistoryBudget(library);
     const deleted = [];
     const rawDeleted = Array.isArray(input.deleted) ? input.deleted : [];
     for (const item of rawDeleted) {
@@ -1362,12 +1375,26 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
             tombstones.delete(id);
     }
     // Over-limit safety: NEVER silently drop older skills when multi-device union exceeds 40.
-    // Keep the local library untouched and pause overwriting Space until the user cleans up.
+    // Keep the exact set of existing local skill IDs (zero skills dropped, zero remote-only
+    // skills added, Space overwrite paused), while still merging newer remote edits for
+    // same-id skills already on this device so local disable/archive/patch never clobbers
+    // another device's newer edits once sync resumes.
     if (next.length > exports.LIBRARY_MAX_SKILLS) {
+        const mergedById = new Map(next.map(skill => [skill.id, skill]));
+        const preservedSkills = local.skills.map(localSkill => {
+            const candidate = mergedById.get(localSkill.id);
+            if (!candidate)
+                return localSkill;
+            const localSpace = stripSkillUsage(localSkill);
+            const candidateSpace = stripSkillUsage(candidate);
+            return compareSpaceSkill(localSpace, candidateSpace) < 0 ? candidate : localSkill;
+        });
+        const preservedLibrary = { version: exports.LIBRARY_VERSION, skills: preservedSkills };
+        pruneHistoryBudget(preservedLibrary);
         return {
-            library: local,
+            library: preservedLibrary,
             tombstones,
-            localChanged: false,
+            localChanged: JSON.stringify(preservedLibrary) !== localJson,
             spaceOutdated: false,
             pulled: [],
             removed: [],
