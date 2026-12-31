@@ -42,6 +42,7 @@ const ctx = {
     spaceUnsafeSkills: [],
     spaceUnsafeNotifiedKey: "",
     remoteCleanSkills: new Map(),
+    remoteUnsafeIds: new Set(),
     recentAutoSpacePushes: [],
     spaceAutoPushPausedUntil: 0,
     catalogLogged: false,
@@ -141,6 +142,7 @@ function resetRuntime() {
     ctx.spaceUnsafeSkills = [];
     ctx.spaceUnsafeNotifiedKey = "";
     ctx.remoteCleanSkills = new Map();
+    ctx.remoteUnsafeIds = new Set();
     ctx.recentAutoSpacePushes = [];
     ctx.spaceAutoPushPausedUntil = 0;
     ctx.catalogLogged = false;

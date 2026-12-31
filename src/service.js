@@ -195,7 +195,7 @@ function handleToolRequest(payload) {
                     : (typeof request.log_limit === "number" ? request.log_limit : undefined),
             });
         case "library_list":
-            return (0, library_js_1.libraryList)();
+            return (0, library_js_1.libraryList)({ forModel: false });
         case "library_get":
             return (0, library_js_1.libraryGet)(idOrName);
         case "library_set_enabled":
@@ -212,7 +212,7 @@ function handleToolRequest(payload) {
         case "sync_status":
             return Promise.resolve((0, sync_js_1.getSpaceSyncStatus)());
         case "distilled_list":
-            return (0, library_js_1.libraryList)();
+            return (0, library_js_1.libraryList)({ forModel: true });
         case "distilled_get":
             return (0, library_js_1.libraryReadForModel)(typeof request.name === "string" ? request.name : "", typeof request.chatId === "string" ? request.chatId : undefined);
         case "distilled_get_many":

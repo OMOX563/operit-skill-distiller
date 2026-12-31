@@ -45,6 +45,10 @@ exports.skipBucket = skipBucket;
 exports.buildCompletionNotice = buildCompletionNotice;
 exports.renderSkillMarkdown = renderSkillMarkdown;
 exports.parseSkillMarkdown = parseSkillMarkdown;
+exports.sha256Hex = sha256Hex;
+exports.tombstoneHashFor = tombstoneHashFor;
+exports.isTombstoneHash = isTombstoneHash;
+exports.lookupTombstone = lookupTombstone;
 exports.stripSkillUsage = stripSkillUsage;
 exports.buildSpaceDocument = buildSpaceDocument;
 exports.spaceDocumentSignature = spaceDocumentSignature;
@@ -335,12 +339,23 @@ function normalizeState(value) {
         for (const item of input.pendingTombstones) {
             if (item === null || typeof item !== "object" || Array.isArray(item))
                 continue;
-            const id = typeof item.id === "string" ? item.id.trim() : "";
             const at = typeof item.at === "number" && Number.isFinite(item.at) ? Math.max(0, item.at) : 0;
-            if (!isValidSkillId(id) || at <= 0 || seen.has(id))
+            if (at <= 0)
                 continue;
-            seen.add(id);
-            list.push({ id, at });
+            const idHash = typeof item.idHash === "string" ? item.idHash.trim() : "";
+            const id = typeof item.id === "string" ? item.id.trim() : "";
+            if (isTombstoneHash(idHash)) {
+                if (seen.has(idHash))
+                    continue;
+                seen.add(idHash);
+                list.push({ idHash, at });
+            }
+            else if (isValidSkillId(id)) {
+                if (seen.has(id))
+                    continue;
+                seen.add(id);
+                list.push({ id, at });
+            }
             if (list.length >= exports.MAX_SPACE_TOMBSTONES)
                 break;
         }
@@ -1117,7 +1132,55 @@ function parseYamlInlineList(raw) {
         items.push(tail);
     return items;
 }
-/** Parses a standard YAML-frontmatter SKILL.md document into librarySave input. */
+function foldYamlLines(lines) {
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (i === 0) {
+            out.push(line);
+            continue;
+        }
+        const prev = lines[i - 1];
+        if (line === "") {
+            out.push("\n");
+        }
+        else if (prev === "") {
+            out.push(line);
+        }
+        else {
+            out.push(" " + line);
+        }
+    }
+    return out.join("").replace(/\n{2,}/g, "\n").trim();
+}
+function isClosedQuotedScalar(raw) {
+    if (raw.length < 2)
+        return false;
+    const q = raw[0];
+    if (q === '"') {
+        if (raw[raw.length - 1] !== '"')
+            return false;
+        let bs = 0;
+        for (let i = raw.length - 2; i >= 1 && raw[i] === "\\"; i--)
+            bs += 1;
+        return bs % 2 === 0;
+    }
+    if (q === "'") {
+        if (raw[raw.length - 1] !== "'")
+            return false;
+        let sq = 0;
+        for (let i = raw.length - 2; i >= 1 && raw[i] === "'"; i--)
+            sq += 1;
+        return sq % 2 === 0;
+    }
+    return false;
+}
+/**
+ * Parses a standard YAML-frontmatter SKILL.md document into librarySave input.
+ * Supports standard YAML multiline scalars (block `|`/`>` with chomping, indented
+ * continuation lines, and multiline quoted scalars) and fails closed with a clear
+ * error when encountering unparseable or unsupported YAML syntax.
+ */
 function parseSkillMarkdown(raw) {
     if (typeof raw !== "string" || !raw.trim())
         return { error: "markdown 不能为空" };
@@ -1130,36 +1193,169 @@ function parseSkillMarkdown(raw) {
     const headerLines = match[1].split("\n");
     const body = (match[2] ?? "").trim();
     const fields = {};
-    let currentListKey = "";
-    for (const rawLine of headerLines) {
-        const line = rawLine.replace(/\s+$/, "");
-        if (!line.trim() || line.trim().startsWith("#"))
+    const LIST_KEYS = new Set(["tags", "triggers", "platforms", "requires_tools", "requirestools"]);
+    for (let i = 0; i < headerLines.length; i++) {
+        const rawLine = headerLines[i].replace(/\s+$/, "");
+        if (!rawLine.trim() || rawLine.trim().startsWith("#"))
             continue;
-        const listItem = line.match(/^\s+-\s+(.*)$/);
-        if (listItem && currentListKey) {
-            if (!Array.isArray(fields[currentListKey]))
-                fields[currentListKey] = [];
-            const val = unquoteYaml(listItem[1]);
-            if (val)
-                fields[currentListKey].push(val);
-            continue;
+        if (/^\s/.test(rawLine)) {
+            return { error: `frontmatter 格式无法解析：第 ${i + 1} 行存在意外缩进` };
         }
-        currentListKey = "";
-        const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
-        if (!kv)
-            continue;
+        const kv = rawLine.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);
+        if (!kv) {
+            return { error: `frontmatter 格式无法解析：第 ${i + 1} 行不是有效的 key: value 字段` };
+        }
         const key = kv[1].trim().toLowerCase();
         const valRaw = kv[2].trim();
+        // Reject unsupported YAML tags, anchors, aliases, or inline mappings.
+        if (/^(?:![A-Za-z0-9_!-]*|&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)(?:\s|$)/.test(valRaw)) {
+            return { error: `frontmatter 包含暂不支持的 YAML 语法（字段 ${key}）` };
+        }
+        if (valRaw.startsWith("{")) {
+            return { error: `frontmatter 包含暂不支持的 YAML 映射格式（字段 ${key}），请改用字符串或列表` };
+        }
+        // 1. Standard YAML block scalar (`|`, `|-`, `|+`, `>`, `>-`, `>+`, optional indent digit).
+        const blockHeader = valRaw.match(/^([|>])([1-9])?([+-])?(?:[ \t]+#.*)?$/);
+        if (blockHeader) {
+            const style = blockHeader[1];
+            const chomp = blockHeader[3] || "";
+            const explicitIndent = blockHeader[2] ? Number(blockHeader[2]) : 0;
+            const rawBlock = [];
+            let detectedIndent = explicitIndent;
+            while (i + 1 < headerLines.length) {
+                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
+                if (!nextRaw.trim()) {
+                    rawBlock.push("");
+                    i += 1;
+                    continue;
+                }
+                const indentMatch = nextRaw.match(/^([ \t]+)/);
+                if (!indentMatch)
+                    break;
+                if (indentMatch[1].includes("\t")) {
+                    return { error: `frontmatter 格式无法解析：第 ${i + 2} 行块文本使用了 Tab 缩进，请改用空格` };
+                }
+                const indentLen = indentMatch[1].length;
+                if (detectedIndent === 0)
+                    detectedIndent = indentLen;
+                if (indentLen < detectedIndent)
+                    break;
+                rawBlock.push(nextRaw.slice(detectedIndent));
+                i += 1;
+            }
+            while (rawBlock.length > 0 && rawBlock[rawBlock.length - 1] === "" && chomp !== "+")
+                rawBlock.pop();
+            const joined = style === ">" ? foldYamlLines(rawBlock) : rawBlock.join("\n").trim();
+            fields[key] = joined;
+            continue;
+        }
+        // Malformed block indicator (e.g. `|invalid` or `>>`).
+        if (/^[|>]/.test(valRaw)) {
+            return { error: `frontmatter 块标量格式无法解析（字段 ${key}：${valRaw}）` };
+        }
+        // 2. Inline list (`[a, b]`) — must be properly closed.
+        if (valRaw.startsWith("[")) {
+            let combined = valRaw;
+            while (!combined.endsWith("]") && i + 1 < headerLines.length) {
+                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
+                if (!nextRaw.trim()) {
+                    i += 1;
+                    continue;
+                }
+                if (!/^\s+/.test(nextRaw))
+                    break;
+                combined += " " + nextRaw.trim();
+                i += 1;
+            }
+            if (!combined.endsWith("]")) {
+                return { error: `frontmatter 列表未闭合（字段 ${key}）` };
+            }
+            fields[key] = parseYamlInlineList(combined);
+            continue;
+        }
+        // 3. Single- or multi-line quoted scalar (`"..."` or `'...'`).
+        if (valRaw.startsWith('"') || valRaw.startsWith("'")) {
+            let combined = valRaw;
+            while (!isClosedQuotedScalar(combined) && i + 1 < headerLines.length) {
+                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
+                if (!nextRaw.trim()) {
+                    combined += "\n";
+                    i += 1;
+                    continue;
+                }
+                if (!/^\s+/.test(nextRaw))
+                    break;
+                combined += " " + nextRaw.trim();
+                i += 1;
+            }
+            if (!isClosedQuotedScalar(combined)) {
+                return { error: `frontmatter 引号未闭合（字段 ${key}）` };
+            }
+            fields[key] = unquoteYaml(combined);
+            continue;
+        }
+        // 4. Empty value on key line -> indented YAML list (`- item`) OR indented multiline plain scalar.
         if (!valRaw) {
-            currentListKey = key;
-            fields[key] = [];
+            const indentedLines = [];
+            let hasListItems = false;
+            let hasPlainLines = false;
+            while (i + 1 < headerLines.length) {
+                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
+                if (!nextRaw.trim() || nextRaw.trim().startsWith("#")) {
+                    i += 1;
+                    continue;
+                }
+                if (!/^[ \t]+/.test(nextRaw))
+                    break;
+                const listItem = nextRaw.match(/^[ \t]+-[ \t]+(.*)$/);
+                if (listItem) {
+                    hasListItems = true;
+                    indentedLines.push(unquoteYaml(listItem[1]));
+                }
+                else {
+                    // Nested `subkey: val` mapping inside a scalar/list field is unsupported: fail closed!
+                    if (/^[ \t]+[A-Za-z0-9_-]+[ \t]*:/.test(nextRaw) && !LIST_KEYS.has(key)) {
+                        return { error: `frontmatter 不支持嵌套映射格式（字段 ${key} 第 ${i + 2} 行）` };
+                    }
+                    hasPlainLines = true;
+                    indentedLines.push(nextRaw.trim());
+                }
+                i += 1;
+            }
+            if (hasListItems && hasPlainLines) {
+                return { error: `frontmatter 列表与普通文本混排无法解析（字段 ${key}）` };
+            }
+            if (hasListItems) {
+                fields[key] = indentedLines.filter(Boolean);
+            }
+            else if (hasPlainLines) {
+                if (LIST_KEYS.has(key)) {
+                    return { error: `frontmatter 列表字段 ${key} 格式无法解析（请使用 - item 或 [a, b]）` };
+                }
+                fields[key] = indentedLines.join(" ").trim();
+            }
+            else {
+                fields[key] = LIST_KEYS.has(key) ? [] : "";
+            }
+            continue;
         }
-        else if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
-            fields[key] = parseYamlInlineList(valRaw);
+        // 5. Plain scalar on key line, optionally followed by indented continuation lines.
+        const plainLines = [valRaw];
+        while (i + 1 < headerLines.length) {
+            const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
+            if (!nextRaw.trim()) {
+                i += 1;
+                continue;
+            }
+            if (!/^[ \t]+/.test(nextRaw))
+                break;
+            if (/^[ \t]+-[ \t]+/.test(nextRaw) || /^[ \t]+[A-Za-z0-9_-]+[ \t]*:/.test(nextRaw)) {
+                return { error: `frontmatter 格式无法解析（字段 ${key} 第 ${i + 2} 行包含意外的列表或子字段）` };
+            }
+            plainLines.push(nextRaw.trim());
+            i += 1;
         }
-        else {
-            fields[key] = unquoteYaml(valRaw);
-        }
+        fields[key] = plainLines.join(" ").trim();
     }
     const name = typeof fields.name === "string" ? fields.name.trim() : "";
     const description = typeof fields.description === "string" ? fields.description.trim() : "";
@@ -1181,6 +1377,110 @@ function parseSkillMarkdown(raw) {
     };
 }
 /* ------------------------------------------------------------------------- */
+/* Pure JS SHA-256 (zero external deps) for non-reversible tombstone hashes   */
+/* ------------------------------------------------------------------------- */
+const SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+function utf8Bytes(str) {
+    const bytes = [];
+    for (let i = 0; i < str.length; i++) {
+        let cp = str.charCodeAt(i);
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+            const lo = str.charCodeAt(i + 1);
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+                cp = ((cp - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+                i += 1;
+            }
+        }
+        if (cp < 0x80) {
+            bytes.push(cp);
+        }
+        else if (cp < 0x800) {
+            bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+        }
+        else if (cp < 0x10000) {
+            bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        }
+        else {
+            bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        }
+    }
+    return bytes;
+}
+function sha256Hex(input) {
+    const bytes = utf8Bytes(String(input ?? ""));
+    const bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while ((bytes.length % 64) !== 56)
+        bytes.push(0);
+    const hiLen = Math.floor(bitLen / 0x100000000);
+    const loLen = bitLen >>> 0;
+    bytes.push((hiLen >>> 24) & 0xff, (hiLen >>> 16) & 0xff, (hiLen >>> 8) & 0xff, hiLen & 0xff);
+    bytes.push((loLen >>> 24) & 0xff, (loLen >>> 16) & 0xff, (loLen >>> 8) & 0xff, loLen & 0xff);
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Array(64);
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+        for (let i = 0; i < 16; i++) {
+            w[i] = ((bytes[offset + i * 4] << 24) | (bytes[offset + i * 4 + 1] << 16) | (bytes[offset + i * 4 + 2] << 8) | bytes[offset + i * 4 + 3]) >>> 0;
+        }
+        for (let i = 16; i < 64; i++) {
+            const s0 = (((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3)) >>> 0;
+            const s1 = (((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10)) >>> 0;
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+        let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+        for (let i = 0; i < 64; i++) {
+            const S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+            const ch = ((e & f) ^ (~e & g)) >>> 0;
+            const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+            const S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+            const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+            const t2 = (S0 + maj) >>> 0;
+            h = g; g = f; f = e; e = (d + t1) >>> 0;
+            d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+        h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => v.toString(16).padStart(8, "0")).join("");
+}
+const TOMBSTONE_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
+function tombstoneHashFor(id) {
+    return `sha256:${sha256Hex(String(id ?? ""))}`;
+}
+function isTombstoneHash(value) {
+    return typeof value === "string" && TOMBSTONE_HASH_PATTERN.test(value);
+}
+function tombstoneEntryKey(item) {
+    if (!item || typeof item !== "object")
+        return "";
+    if (isTombstoneHash(item.idHash))
+        return item.idHash;
+    if (typeof item.id === "string" && isValidSkillId(item.id))
+        return item.id;
+    return "";
+}
+function lookupTombstone(tombstones, skillId) {
+    if (!tombstones || typeof skillId !== "string" || !skillId)
+        return undefined;
+    const direct = tombstones.get(skillId);
+    const hashed = tombstones.get(tombstoneHashFor(skillId));
+    if (direct === undefined)
+        return hashed;
+    if (hashed === undefined)
+        return direct;
+    return Math.max(direct, hashed);
+}
+/* ------------------------------------------------------------------------- */
 /* Cross-device library sync via the shared Space plugin data dir             */
 /* ------------------------------------------------------------------------- */
 exports.LIBRARY_SPACE_VERSION = 1;
@@ -1193,14 +1493,14 @@ function stripSkillUsage(skill) {
     return clone;
 }
 function sortTombstones(deleted) {
-    return deleted.slice().sort((left, right) => right.at - left.at || left.id.localeCompare(right.id));
+    return deleted.slice().sort((left, right) => right.at - left.at || tombstoneEntryKey(left).localeCompare(tombstoneEntryKey(right)));
 }
 /** Builds the canonical space document for the current library + tombstones. */
 function buildSpaceDocument(library, tombstones, deviceId, now) {
     const cutoff = now - exports.SPACE_TOMBSTONE_TTL_MS;
     const deleted = sortTombstones(Array.from(tombstones.entries())
-        .filter(([, at]) => Number.isFinite(at) && at >= cutoff)
-        .map(([id, at]) => ({ id, at }))).slice(0, exports.MAX_SPACE_TOMBSTONES);
+        .filter(([key, at]) => Number.isFinite(at) && at >= cutoff && (isTombstoneHash(key) || isValidSkillId(key)))
+        .map(([key, at]) => (isTombstoneHash(key) ? { idHash: key, at } : { id: key, at }))).slice(0, exports.MAX_SPACE_TOMBSTONES);
     const skills = library.skills.slice().sort((left, right) => left.id.localeCompare(right.id)).map(stripSkillUsage);
     return { version: exports.LIBRARY_SPACE_VERSION, updatedAt: now, deviceId: sanitizeTitle(deviceId).replace(/\s+/g, "_") || "device", deleted, skills };
 }
@@ -1208,7 +1508,7 @@ function buildSpaceDocument(library, tombstones, deviceId, now) {
 function spaceDocumentSignature(doc, minTombstoneAt = 0) {
     const deleted = sortTombstones(doc.deleted)
         .filter(item => item.at >= minTombstoneAt)
-        .map(item => ({ id: item.id, at: item.at }));
+        .map(item => (isTombstoneHash(item.idHash) ? { idHash: item.idHash, at: item.at } : { id: item.id, at: item.at }));
     const skills = doc.skills
         .slice()
         .sort((left, right) => left.id.localeCompare(right.id))
@@ -1243,11 +1543,15 @@ function normalizeSpaceDocument(value, options = {}) {
         if (item === null || typeof item !== "object")
             continue;
         const record = item;
-        if (!isValidSkillId(record.id))
-            continue;
         if (typeof record.at !== "number" || !Number.isFinite(record.at))
             continue;
-        deleted.push({ id: record.id, at: Math.max(0, record.at) });
+        const at = Math.max(0, record.at);
+        if (isTombstoneHash(record.idHash)) {
+            deleted.push({ idHash: record.idHash, at });
+        }
+        else if (isValidSkillId(record.id)) {
+            deleted.push({ id: record.id, at });
+        }
     }
     const skills = library.skills.map(stripSkillUsage);
     return {
@@ -1276,13 +1580,13 @@ function compareSpaceSkill(left, right) {
 }
 /**
  * Ids known to exist in the shared space document that a push would remove
- * without a local tombstone — an accidental delete that must be blocked.
+ * without a local tombstone (plain or hashed) — an accidental delete that must be blocked.
  */
 function findUnexpectedDeletes(knownIds, nextIds, tombstones) {
     const next = new Set(nextIds);
     const result = [];
     for (const id of knownIds) {
-        if (!next.has(id) && !tombstones.has(id))
+        if (!next.has(id) && lookupTombstone(tombstones, id) === undefined)
             result.push(id);
     }
     return result.sort();
@@ -1290,23 +1594,26 @@ function findUnexpectedDeletes(knownIds, nextIds, tombstones) {
 /**
  * Merges the device-local library with the shared space document:
  * - per skill, the copy with the newer updatedAt/version wins (tie: larger JSON);
- * - tombstones newer than or equal to a skill's updatedAt delete it;
+ * - tombstones (plain or hashed) newer than or equal to a skill's updatedAt delete it;
  * - usage stats always stay from the local copy (never synced).
  */
 function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
     const localJson = JSON.stringify(local);
     const tombstones = new Map();
     if (remote) {
-        for (const item of remote.deleted)
-            tombstones.set(item.id, Math.max(item.at, tombstones.get(item.id) ?? 0));
+        for (const item of remote.deleted) {
+            const key = tombstoneEntryKey(item);
+            if (key)
+                tombstones.set(key, Math.max(item.at, tombstones.get(key) ?? 0));
+        }
     }
     // Local tombstones not yet accepted by the shared file (offline delete / failed push)
     // must survive the merge, otherwise the remote copy would resurrect the deleted skill.
     if (pendingTombstones) {
-        for (const [id, at] of pendingTombstones) {
-            if (!Number.isFinite(at))
+        for (const [key, at] of pendingTombstones) {
+            if (!Number.isFinite(at) || (!isTombstoneHash(key) && !isValidSkillId(key)))
                 continue;
-            tombstones.set(id, Math.max(at, tombstones.get(id) ?? 0));
+            tombstones.set(key, Math.max(at, tombstones.get(key) ?? 0));
         }
     }
     const localSkills = new Map(local.skills.map(skill => [skill.id, skill]));
@@ -1332,14 +1639,16 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
         else {
             chosen = remoteSkill;
         }
-        const tombstone = tombstones.get(id);
+        const tombstone = lookupTombstone(tombstones, id);
         if (tombstone !== undefined && tombstone >= chosen.updatedAt) {
             if (localSkill)
                 removed.push(id);
             continue;
         }
-        if (tombstone !== undefined && chosen.updatedAt > tombstone)
+        if (tombstone !== undefined && chosen.updatedAt > tombstone) {
             tombstones.delete(id);
+            tombstones.delete(tombstoneHashFor(id));
+        }
         if (!localSkill)
             pulled.push(id);
         // Build the merged skill with the same key order as normalizeSkill so JSON

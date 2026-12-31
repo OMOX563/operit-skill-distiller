@@ -319,10 +319,17 @@ async function distilled_skill_read(params) {
         });
         const skills = Array.isArray(batch?.skills) ? batch.skills : [];
         const missing = Array.isArray(batch?.missing) ? batch.missing : [];
+        const blockedCount = typeof batch?.blockedCount === "number" ? batch.blockedCount : 0;
+        const notes = [];
+        if (missing.length > 0)
+            notes.push(`未找到：${missing.join(", ")}（用 distilled_skill_list 查看全部 id）`);
+        if (blockedCount > 0)
+            notes.push(`另有 ${blockedCount} 个技能含敏感凭据，已从模型访问中隔离（请在本地「经验沉淀技能库」清理）`);
         return {
             skills: skills.map(compactSkillView),
             missing,
-            note: missing.length > 0 ? `未找到：${missing.join(", ")}（用 distilled_skill_list 查看全部 id）` : undefined,
+            blockedCount: blockedCount > 0 ? blockedCount : undefined,
+            note: notes.length > 0 ? notes.join("；") : undefined,
         };
     }
     const name = typeof params?.name === "string" ? params.name.trim() : "";
@@ -331,6 +338,8 @@ async function distilled_skill_read(params) {
     const skill = await mainCall({ action: "distilled_get", name, chatId });
     if (!skill || typeof skill !== "object")
         throw new Error(`技能不存在：${name}`);
+    if (skill.blocked)
+        throw new Error(typeof skill.error === "string" && skill.error ? skill.error : "该技能含敏感凭据，已从模型访问中隔离");
     const files = Array.isArray(skill.files) ? skill.files : [];
     const path = typeof params?.path === "string" ? params.path.trim() : "";
     if (path) {

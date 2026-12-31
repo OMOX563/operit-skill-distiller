@@ -1021,4 +1021,78 @@ export const hermesTests = [
         assert.equal(syncedShared.archived, true, "Resumed sync must preserve Device A's archive state");
         assert.equal(syncedShared.files.length, 1, "Resumed sync must preserve Device A's attachment");
     }],
+
+    ["HERMES-10: Standard YAML multiline description import (|, >-, indented, multiline quotes) & fail-closed on unparseable YAML", async () => {
+        createMockHost(null, null);
+
+        // 1. Literal block scalar `|`
+        const mdLiteral = [
+            "---",
+            "name: yaml_literal",
+            "description: |",
+            "  处理多行描述的技能。",
+            "  当用户导入标准 SKILL.md 时使用。",
+            "tags:",
+            "  - yaml",
+            "  - import",
+            "---",
+            "## 何时使用",
+            "导入多行描述",
+            "## 步骤",
+            "1. 解析 frontmatter",
+            "## 验证",
+            "描述完整保留",
+        ].join("\n");
+        const r1 = await service.libraryImportSkillMd({ markdown: mdLiteral });
+        assert.equal(r1.saved, true);
+        const s1 = await service.libraryGet("yaml_literal");
+        assert.ok(s1.description.includes("处理多行描述的技能。") && s1.description.includes("当用户导入标准 SKILL.md 时使用。"));
+        assert.deepEqual(s1.tags, ["yaml", "import"]);
+
+        // 2. Folded block scalar `>-`
+        const mdFolded = [
+            "---",
+            "name: yaml_folded",
+            "description: >-",
+            "  折叠多行描述第一句，",
+            "  第二句继续说明触发场景。",
+            "---",
+            "## 何时使用",
+            "折叠测试",
+            "## 步骤",
+            "1. 执行",
+            "## 验证",
+            "通过",
+        ].join("\n");
+        const r2 = await service.libraryImportSkillMd({ markdown: mdFolded });
+        assert.equal(r2.saved, true);
+        const s2 = await service.libraryGet("yaml_folded");
+        assert.ok(s2.description.includes("折叠多行描述第一句，") && s2.description.includes("第二句继续说明触发场景。"));
+
+        // 3. Indented continuation & multiline quoted scalar
+        const mdIndented = "---\nname: yaml_indented\ndescription:\n  缩进第一行\n  缩进第二行\n---\n## 何时使用\nx\n## 步骤\n1. x\n## 验证\nx";
+        const r3 = await service.libraryImportSkillMd({ markdown: mdIndented });
+        assert.equal(r3.saved, true);
+        assert.ok((await service.libraryGet("yaml_indented")).description.includes("缩进第二行"));
+
+        const mdQuoted = '---\nname: yaml_quoted\ndescription: "引号第一行\n  引号第二行"\n---\n## 何时使用\nx\n## 步骤\n1. x\n## 验证\nx';
+        const r4 = await service.libraryImportSkillMd({ markdown: mdQuoted });
+        assert.equal(r4.saved, true);
+        assert.ok((await service.libraryGet("yaml_quoted")).description.includes("引号第二行"));
+
+        // 4. Unparseable / unsupported YAML MUST fail closed (saved=false with error)
+        const badCases = [
+            '---\nname: bad_unclosed_q\ndescription: "未闭合引号\n---\n## 步骤\n1. x',
+            "---\nname: bad_unclosed_list\ndescription: ok\ntags: [a, b\n---\n## 步骤\n1. x",
+            "---\nname: bad_mapping\ndescription: { zh: 'x' }\n---\n## 步骤\n1. x",
+            "---\nname: bad_nested\ndescription:\n  zh: 嵌套映射\n---\n## 步骤\n1. x",
+            "---\nname: bad_tag\ndescription: !!str test\n---\n## 步骤\n1. x",
+            "---\nname: bad_line\nnot a valid yaml line\ndescription: ok\n---\n## 步骤\n1. x",
+        ];
+        for (const md of badCases) {
+            const res = await service.libraryImportSkillMd({ markdown: md });
+            assert.equal(res.saved, false, `Unparseable YAML must NOT save:\n${md}`);
+            assert.ok(typeof res.error === "string" && res.error.length > 0);
+        }
+    }],
 ];

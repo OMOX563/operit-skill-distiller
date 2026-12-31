@@ -16,6 +16,8 @@ exports.tokenSet = tokenSet;
 exports.jaccard = jaccard;
 exports.lintSkill = lintSkill;
 exports.lintMetadata = lintMetadata;
+exports.isSensitiveSkillId = isSensitiveSkillId;
+exports.safeSkillLabel = safeSkillLabel;
 exports.inspectSkillSafety = inspectSkillSafety;
 exports.formatLintFeedback = formatLintFeedback;
 const model_js_1 = require("./model.js");
@@ -302,15 +304,26 @@ function scanOuterQuoted(text, start, lineEnd, openQuote, escapedOuter) {
     }
     return { closed: false, end: lineEnd, closingLen: 0 };
 }
-/** Scans a JSON-style array of header values `["v1", "v2"]` on one line. */
-function scanHeaderArray(text, start, lineEnd) {
+/** Scans a JSON-style array of header values `["v1", "v2"]` (supports single or multi-line). */
+function scanHeaderArray(text, start, limitEnd) {
     let i = start + 1;
     let inQuote = "";
-    while (i < lineEnd) {
+    let escapedQuote = false;
+    while (i < limitEnd) {
         const ch = text[i];
         if (inQuote) {
+            if (escapedQuote) {
+                if (ch === inQuote && countPrecedingBackslashes(text, i) === 1) {
+                    inQuote = "";
+                    escapedQuote = false;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             if (ch === "\\") {
-                i = Math.min(lineEnd, i + 2);
+                i = Math.min(limitEnd, i + 2);
                 continue;
             }
             if (ch === inQuote)
@@ -318,8 +331,15 @@ function scanHeaderArray(text, start, lineEnd) {
             i += 1;
             continue;
         }
-        if (ch === '"' || ch === "'") {
+        if (ch === "\\" && i + 1 < limitEnd && (text[i + 1] === '"' || text[i + 1] === "'")) {
+            inQuote = text[i + 1];
+            escapedQuote = true;
+            i += 2;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
             inQuote = ch;
+            escapedQuote = false;
             i += 1;
             continue;
         }
@@ -327,7 +347,90 @@ function scanHeaderArray(text, start, lineEnd) {
             return { closed: true, end: i + 1 };
         i += 1;
     }
-    return { closed: false, end: lineEnd };
+    return { closed: false, end: limitEnd };
+}
+/** Extracts individual elements from a header array literal `["a", "b"]` for per-item secret checks. */
+function parseHeaderArrayItems(arrayLiteral) {
+    const inner = arrayLiteral.slice(1, arrayLiteral.endsWith("]") ? -1 : arrayLiteral.length);
+    const items = [];
+    let current = "";
+    let inQuote = "";
+    let escapedQuote = false;
+    const flush = () => {
+        let trimmed = current.trim();
+        current = "";
+        if (!trimmed)
+            return;
+        if (trimmed.length >= 4 && trimmed.startsWith('\\"') && trimmed.endsWith('\\"'))
+            trimmed = trimmed.slice(2, -2).trim();
+        else if (trimmed.length >= 4 && trimmed.startsWith("\\'") && trimmed.endsWith("\\'"))
+            trimmed = trimmed.slice(2, -2).trim();
+        else if (trimmed.length >= 2 && ((trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"')
+            || (trimmed[0] === "'" && trimmed[trimmed.length - 1] === "'")
+            || (trimmed[0] === "`" && trimmed[trimmed.length - 1] === "`")))
+            trimmed = trimmed.slice(1, -1).trim();
+        if (trimmed)
+            items.push(trimmed);
+    };
+    for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i];
+        if (inQuote) {
+            if (escapedQuote) {
+                current += ch;
+                if (ch === inQuote && countPrecedingBackslashes(inner, i) === 1) {
+                    inQuote = "";
+                    escapedQuote = false;
+                }
+                continue;
+            }
+            if (ch === "\\" && i + 1 < inner.length) {
+                current += ch + inner[i + 1];
+                i += 1;
+                continue;
+            }
+            current += ch;
+            if (ch === inQuote)
+                inQuote = "";
+            continue;
+        }
+        if (ch === "\\" && i + 1 < inner.length && (inner[i + 1] === '"' || inner[i + 1] === "'")) {
+            inQuote = inner[i + 1];
+            escapedQuote = true;
+            current += ch + inner[i + 1];
+            i += 1;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+            inQuote = ch;
+            escapedQuote = false;
+            current += ch;
+            continue;
+        }
+        if (ch === ",") {
+            flush();
+            continue;
+        }
+        current += ch;
+    }
+    flush();
+    return items;
+}
+function isHeaderItemPlaceholder(item) {
+    const val = String(item || "").trim();
+    if (!val || PLACEHOLDER_VALUE.test(val))
+        return true;
+    const scheme = val.match(/^(?:Bearer|Basic|Digest|Token|ApiKey|Api-Key|OAuth|Signature|HMAC)\s+(.+)$/i);
+    if (scheme && PLACEHOLDER_VALUE.test(scheme[1].trim()))
+        return true;
+    // Cookie/session list items such as `sid=<你的 cookie>; Path=/; HttpOnly`
+    const firstPart = val.split(";")[0].trim();
+    const eqIdx = firstPart.indexOf("=");
+    if (eqIdx > 0) {
+        const rhs = firstPart.slice(eqIdx + 1).trim();
+        if (!rhs || PLACEHOLDER_VALUE.test(rhs))
+            return true;
+    }
+    return false;
 }
 /**
  * Masks whole sensitive header values (`Authorization`, `Proxy-Authorization`,
@@ -400,11 +503,12 @@ function redactHeaderValues(text) {
         }
         // Mode 3: JSON array of header values (e.g. `{"Set-Cookie": ["a=1", "b=2"]}`),
         // excluding legacy `[redacted]...` prefixes which belong to Mode 4.
-        // Emit quoted `"[redacted]"` so the result stays valid JSON and idempotent on re-read.
+        // Supports both single-line and multi-line JSON arrays; emits quoted `"[redacted]"`
+        // so the result stays valid JSON and idempotent on re-read.
         if (text[valStart] === "[" && !text.slice(valStart).toLowerCase().startsWith(REDACTED_TEXT)) {
-            const arr = scanHeaderArray(text, valStart, lineEnd);
+            const arr = scanHeaderArray(text, valStart, Math.min(text.length, valStart + 4000));
             out += `"${REDACTED_TEXT}"`;
-            cursor = arr.end;
+            cursor = arr.closed ? arr.end : lineEnd;
             SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
             match = SENSITIVE_HEADER_PREFIX.exec(text);
             continue;
@@ -427,6 +531,26 @@ function scanSecrets(text) {
         if (item.pattern.test(text))
             blockers.push(`疑似包含${item.label}`);
     }
+    // Check array-valued sensitive headers (e.g. `{"Set-Cookie": ["a=secret"], "Authorization": ["Bearer tok"]}`)
+    // item by item so credentials inside JSON/array header values cannot bypass save, sync, or history checks.
+    SENSITIVE_HEADER_PREFIX.lastIndex = 0;
+    let hdrMatch = SENSITIVE_HEADER_PREFIX.exec(text);
+    while (hdrMatch) {
+        const headerName = String(hdrMatch[1] || "").toLowerCase();
+        const valStart = hdrMatch.index + hdrMatch[0].length;
+        if (valStart < text.length && text[valStart] === "[" && !text.slice(valStart).toLowerCase().startsWith(REDACTED_TEXT)) {
+            const arr = scanHeaderArray(text, valStart, Math.min(text.length, valStart + 4000));
+            const items = parseHeaderArrayItems(text.slice(valStart, arr.end));
+            const hasRealCred = items.some(item => !isHeaderItemPlaceholder(item));
+            if (hasRealCred) {
+                blockers.push(`疑似包含数组形式敏感请求头凭据（${headerName}），请改用占位符`);
+                break;
+            }
+            SENSITIVE_HEADER_PREFIX.lastIndex = arr.end;
+        }
+        hdrMatch = SENSITIVE_HEADER_PREFIX.exec(text);
+    }
+    SENSITIVE_HEADER_PREFIX.lastIndex = 0;
     BEARER_SCAN_PATTERN.lastIndex = 0;
     let bearerMatch = BEARER_SCAN_PATTERN.exec(text);
     while (bearerMatch) {
@@ -674,6 +798,28 @@ function jaccard(left, right) {
             shared += 1;
     return shared / (left.size + right.size - shared);
 }
+const SENSITIVE_ID_PATTERN = /^(?:bearer|basic|token|oauth|digest)[._-][A-Za-z0-9+/=._-]{6,}$/i;
+/** True when a skill id itself embeds credential/PII/injection content. */
+function isSensitiveSkillId(id) {
+    if (typeof id !== "string" || !id.trim())
+        return false;
+    const trimmed = id.trim();
+    if (SENSITIVE_ID_PATTERN.test(trimmed))
+        return true;
+    if (scanSecrets(trimmed).length > 0 || scanInjection(trimmed).length > 0)
+        return true;
+    return redactSecrets(trimmed) !== trimmed;
+}
+/** Safe label for notifications, status messages, and logs (never reveals secret skill IDs). */
+function safeSkillLabel(id) {
+    if (typeof id !== "string" || !id.trim())
+        return "[redacted]";
+    const trimmed = id.trim();
+    if (!isSensitiveSkillId(trimmed))
+        return trimmed;
+    const masked = redactSecrets(trimmed);
+    return masked !== trimmed ? masked : "[敏感技能名已遮盖]";
+}
 /**
  * Scans the catalog-visible metadata (skill name, tags, category, attachment
  * paths) with the same secret/injection rules as the body: these fields are
@@ -697,6 +843,8 @@ function lintMetadata(input) {
         },
     ];
     const blockers = [];
+    if (typeof input.id === "string" && SENSITIVE_ID_PATTERN.test(input.id.trim()))
+        blockers.push("技能名：疑似包含认证凭据标识");
     for (const field of fields) {
         if (!field.text)
             continue;

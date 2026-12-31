@@ -118,7 +118,11 @@ async function open() {
     if (Array.isArray(loadedState.pendingTombstones)) {
         const cutoff = Date.now() - model_js_1.SPACE_TOMBSTONE_TTL_MS;
         for (const item of loadedState.pendingTombstones) {
-            if (item && typeof item.id === "string" && typeof item.at === "number" && item.at >= cutoff)
+            if (!item || typeof item.at !== "number" || item.at < cutoff)
+                continue;
+            if ((0, model_js_1.isTombstoneHash)(item.idHash))
+                runtime_js_1.ctx.spaceTombstones.set(item.idHash, item.at);
+            else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id))
                 runtime_js_1.ctx.spaceTombstones.set(item.id, item.at);
         }
     }

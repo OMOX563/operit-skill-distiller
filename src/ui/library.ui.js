@@ -203,7 +203,7 @@ function Screen(ctx) {
             metaParts.push("已停用（不再自动注入）");
         if (skill.suspicious)
             metaParts.push("可疑：失败次数≥成功");
-        if (Array.isArray(unsafeIds) && unsafeIds.includes(skill.id))
+        if (skill.unsafe || (Array.isArray(unsafeIds) && unsafeIds.includes(skill.id)))
             metaParts.push("含凭据·仅本机");
         return UI.Card({
             key: `sd-skill-${skill.id}`,
@@ -232,7 +232,16 @@ function Screen(ctx) {
                         onCheckedChange: (value) => {
                             if (busy)
                                 return;
-                            if (skill.archived) {
+                            if (skill.unsafe) {
+            const areaText = Array.isArray(skill.unsafeAreas) && skill.unsafeAreas.length > 0 ? `（命中：${skill.unsafeAreas.join("/")}）` : "";
+            items.push(UI.Card({ key: "sd-detail-unsafe", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
+                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
+                    UI.Text({ text: `含敏感凭据，已隔离${areaText}`, style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
+                    UI.Text({ text: "该技能已从系统提示目录、模型工具与跨设备同步中隔离，仅限本机查看；请清理凭据或点击下方删除。", style: "bodySmall", color: colors.onErrorContainer }),
+                ]),
+            ]));
+        }
+        if (skill.archived) {
                                 void ctx.showToast("已归档：请进入详情页点「恢复归档」后再启用");
                                 return;
                             }
@@ -347,6 +356,15 @@ function Screen(ctx) {
                 }),
             ]),
         ]));
+        if (skill.unsafe) {
+            const areaText = Array.isArray(skill.unsafeAreas) && skill.unsafeAreas.length > 0 ? `（命中：${skill.unsafeAreas.join("/")}）` : "";
+            items.push(UI.Card({ key: "sd-detail-unsafe", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
+                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
+                    UI.Text({ text: `含敏感凭据，已隔离${areaText}`, style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
+                    UI.Text({ text: "该技能已从系统提示目录、模型工具与跨设备同步中隔离，仅限本机查看；请清理凭据或点击下方删除。", style: "bodySmall", color: colors.onErrorContainer }),
+                ]),
+            ]));
+        }
         if (skill.archived) {
             items.push(UI.Text({ text: "已归档：不注入系统提示、不在搜索默认结果中，可随时恢复。", style: "labelSmall", color: colors.onSurfaceVariant }));
         }
@@ -463,7 +481,16 @@ function Screen(ctx) {
                 onCheckedChange: (value) => {
                     if (busy)
                         return;
-                    if (skill.archived) {
+                    if (skill.unsafe) {
+            const areaText = Array.isArray(skill.unsafeAreas) && skill.unsafeAreas.length > 0 ? `（命中：${skill.unsafeAreas.join("/")}）` : "";
+            items.push(UI.Card({ key: "sd-detail-unsafe", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
+                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
+                    UI.Text({ text: `含敏感凭据，已隔离${areaText}`, style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
+                    UI.Text({ text: "该技能已从系统提示目录、模型工具与跨设备同步中隔离，仅限本机查看；请清理凭据或点击下方删除。", style: "bodySmall", color: colors.onErrorContainer }),
+                ]),
+            ]));
+        }
+        if (skill.archived) {
                         void ctx.showToast("已归档：请先点「恢复归档」");
                         return;
                     }

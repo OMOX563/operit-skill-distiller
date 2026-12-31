@@ -5,6 +5,7 @@
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.buildTranscript = buildTranscript;
+const lint_js_1 = require("./lint.js");
 const SENDER_LABELS = {
     user: "用户",
     ai: "助手",
@@ -23,8 +24,10 @@ function normalizeContent(content) {
         .trim();
 }
 /**
- * Builds the transcript. Newest messages are kept first within the character
- * budget, then the kept entries are returned oldest → newest.
+ * Builds the transcript. Every message is redacted for secrets/credentials BEFORE
+ * whitespace normalization or truncation so neither auto/manual review tasks nor
+ * subagent chat pages ever hand raw credentials to a subagent. Newest messages are
+ * kept first within the character budget, then returned oldest → newest.
  */
 function buildTranscript(messages, maxChars) {
     const entries = [];
@@ -34,7 +37,11 @@ function buildTranscript(messages, maxChars) {
         const sender = typeof message.sender === "string" ? message.sender : "";
         if (SKIPPED_SENDERS.has(sender))
             return;
-        const content = typeof message.content === "string" ? normalizeContent(message.content) : "";
+        const raw = typeof message.content === "string" ? message.content : "";
+        if (!raw.trim())
+            return;
+        // Redact before normalizing/truncating so unquoted headers and multi-line values stay bounded accurately.
+        const content = normalizeContent((0, lint_js_1.redactSecrets)(raw));
         if (!content)
             return;
         const label = SENDER_LABELS[sender] ?? (sender || "消息");
