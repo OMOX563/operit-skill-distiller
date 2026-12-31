@@ -10,6 +10,9 @@ exports.syncLibraryFromSpace = void 0;
 exports.onRuntimeEvent = void 0;
 exports.tick = void 0;
 exports.chatPage = void 0;
+exports.chatPageForHost = void 0;
+exports.libraryPurgeRemoteUnsafe = libraryPurgeRemoteUnsafe;
+exports.isVerifiedLibraryUi = isVerifiedLibraryUi;
 exports.recordAvailableTools = void 0;
 exports.recordPromptInput = void 0;
 exports.getLibraryCatalog = void 0;
@@ -50,6 +53,7 @@ exports.syncLibraryFromSpace = store_js_1.syncLibraryFromSpace;
 exports.onRuntimeEvent = scheduler_js_1.onRuntimeEvent;
 exports.tick = scheduler_js_1.tick;
 exports.chatPage = scheduler_js_1.chatPage;
+exports.chatPageForHost = scheduler_js_1.chatPageForHost;
 exports.getLibraryCatalog = library_js_1.getLibraryCatalog;
 exports.libraryList = library_js_1.libraryList;
 exports.libraryGet = library_js_1.libraryGet;
@@ -123,6 +127,49 @@ function queueManual(chatIdInput, delayMinutes) {
         return result;
     });
 }
+const LIBRARY_UI_CONTEXT_PREFIX = `toolpkg_compose_dsl:${model_js_1.PLUGIN_ID}:skill_library:`;
+/**
+ * Verifies that an IPC call originated from this plugin's host-mounted Compose DSL
+ * skill-library UI route (`toolpkg_compose_dsl:com.operit2.skill_distiller:skill_library:<instanceId>`).
+ */
+function isVerifiedLibraryUi(meta) {
+    if (!meta || typeof meta !== "object")
+        return false;
+    const caller = typeof meta.callerContextKey === "string" ? meta.callerContextKey.trim() : "";
+    if (!caller.startsWith(LIBRARY_UI_CONTEXT_PREFIX))
+        return false;
+    const instanceId = caller.slice(LIBRARY_UI_CONTEXT_PREFIX.length).trim();
+    if (!instanceId)
+        return false;
+    if (typeof meta.packageTarget === "string" && meta.packageTarget.trim() && meta.packageTarget.trim() !== model_js_1.PLUGIN_ID)
+        return false;
+    return true;
+}
+function libraryPurgeRemoteUnsafe(idHashInput) {
+    return (0, runtime_js_1.serial)(async () => {
+        await (0, store_js_1.open)();
+        return (0, sync_js_1.purgeRemoteUnsafeSkill)(idHashInput);
+    });
+}
+function sanitizeJobSkillId(id) {
+    if (typeof id !== "string" || !id.trim())
+        return "[redacted]";
+    const trimmed = id.trim();
+    if ((0, lint_js_1.isSensitiveSkillId)(trimmed))
+        return (0, lint_js_1.safeSkillLabel)(trimmed);
+    const localSkill = runtime_js_1.ctx.library?.skills?.find(s => s.id === trimmed);
+    if (localSkill && (0, lint_js_1.inspectSkillSafety)(localSkill).metaUnsafe)
+        return "[敏感技能名已遮盖]";
+    return trimmed;
+}
+function sanitizeJobOutcome(outcome) {
+    if (!outcome || typeof outcome !== "object")
+        return outcome;
+    const clean = (0, lint_js_1.redactDeep)(outcome);
+    if (typeof clean.id === "string")
+        clean.id = sanitizeJobSkillId(clean.id);
+    return clean;
+}
 function summarize(job) {
     const item = {
         id: job.id,
@@ -138,13 +185,13 @@ function summarize(job) {
     if (job.signal)
         item.signal = job.signal;
     if (Array.isArray(job.usedSkills) && job.usedSkills.length > 0)
-        item.usedSkills = job.usedSkills.slice();
+        item.usedSkills = job.usedSkills.map(sanitizeJobSkillId);
     if (job.agentId)
         item.agentId = job.agentId;
     if (job.skill)
-        item.skill = (0, lint_js_1.redactDeep)(job.skill);
+        item.skill = sanitizeJobOutcome(job.skill);
     if (Array.isArray(job.skills) && job.skills.length > 0)
-        item.skills = (0, lint_js_1.redactDeep)(job.skills);
+        item.skills = job.skills.map(sanitizeJobOutcome);
     if (job.error)
         item.error = (0, lint_js_1.redactSecrets)(job.error);
     if (job.result)
@@ -171,7 +218,16 @@ function status(options = {}) {
         return snapshot;
     });
 }
-function handleToolRequest(payload) {
+function requireLibraryUiCaller(meta, action) {
+    if (isVerifiedLibraryUi(meta))
+        return null;
+    (0, logger_js_1.logWarn)("ipc", "ui-only-rejected", {
+        action,
+        caller: meta && typeof meta.callerContextKey === "string" ? meta.callerContextKey : "-",
+    });
+    return Promise.reject(new Error(`仅允许从宿主验证的「经验沉淀技能库」页面执行 ${action}`));
+}
+function handleToolRequest(payload, meta) {
     const request = payload !== null && typeof payload === "object" && !Array.isArray(payload)
         ? payload
         : {};
@@ -181,8 +237,8 @@ function handleToolRequest(payload) {
     (0, logger_js_1.logDebug)("ipc", "request", {
         action: typeof request.action === "string" ? request.action : "-",
         chat: typeof request.chatId === "string" ? request.chatId : undefined,
-        id: typeof request.id === "string" ? (0, lint_js_1.redactSecrets)(request.id) : undefined,
-        name: typeof request.name === "string" ? (0, lint_js_1.redactSecrets)(request.name) : undefined,
+        id: typeof request.id === "string" ? (0, lint_js_1.safeSkillLabel)(request.id) : undefined,
+        name: typeof request.name === "string" ? (0, lint_js_1.safeSkillLabel)(request.name) : undefined,
     });
     switch (request.action) {
         case "queue_now":
@@ -195,17 +251,35 @@ function handleToolRequest(payload) {
                     : (typeof request.log_limit === "number" ? request.log_limit : undefined),
             });
         case "library_list":
-            return (0, library_js_1.libraryList)({ forModel: false });
+            return requireLibraryUiCaller(meta, "library_list") || (0, library_js_1.libraryList)({ forModel: false });
         case "library_get":
-            return (0, library_js_1.libraryGet)(idOrName);
+            return requireLibraryUiCaller(meta, "library_get") || (0, library_js_1.libraryGet)(idOrName, { allowUnsafe: true });
         case "library_set_enabled":
-            return (0, library_js_1.librarySetEnabled)(idOrName, (0, runtime_js_1.flag)(request.enabled));
+            return requireLibraryUiCaller(meta, "library_set_enabled") || (0, library_js_1.librarySetEnabled)(idOrName, (0, runtime_js_1.flag)(request.enabled));
         case "library_archive":
-            return (0, library_js_1.libraryArchive)(idOrName, (0, runtime_js_1.flag)(request.archived));
+            return requireLibraryUiCaller(meta, "library_archive") || (0, library_js_1.libraryArchive)(idOrName, (0, runtime_js_1.flag)(request.archived));
         case "library_restore":
-            return (0, library_js_1.libraryRestore)({ name: idOrName, version: typeof request.version === "number" ? request.version : -1 });
-        case "library_delete":
+            return requireLibraryUiCaller(meta, "library_restore") || (0, library_js_1.libraryRestore)({ name: idOrName, version: typeof request.version === "number" ? request.version : -1 });
+        case "library_delete": {
+            const denied = requireLibraryUiCaller(meta, "library_delete");
+            if (denied)
+                return denied;
+            if (!(0, runtime_js_1.flag)(request.confirmed)) {
+                (0, logger_js_1.logWarn)("ipc", "delete-unconfirmed", { id: (0, lint_js_1.safeSkillLabel)(idOrName) });
+                return Promise.resolve({ ok: false, error: "删除操作需要在技能库界面二次确认" });
+            }
             return (0, library_js_1.libraryDelete)(idOrName);
+        }
+        case "library_purge_remote_unsafe": {
+            const denied = requireLibraryUiCaller(meta, "library_purge_remote_unsafe");
+            if (denied)
+                return denied;
+            if (!(0, runtime_js_1.flag)(request.confirmed)) {
+                (0, logger_js_1.logWarn)("ipc", "purge-remote-unconfirmed", {});
+                return Promise.resolve({ ok: false, error: "移除共享空间隔离副本需要在技能库界面二次确认" });
+            }
+            return libraryPurgeRemoteUnsafe(typeof request.idHash === "string" ? request.idHash : "");
+        }
         case "library_sync":
         case "sync_now":
             return (0, store_js_1.syncLibraryFromSpace)();
@@ -281,7 +355,8 @@ function handleToolRequest(payload) {
                 originChatId: typeof request.chatId === "string" ? request.chatId : undefined,
             });
         case "chat_page":
-            return (0, scheduler_js_1.chatPage)(typeof request.chatId === "string" ? request.chatId : "", typeof request.page === "number" ? request.page : 0, typeof request.limit === "number" ? request.limit : undefined);
+            // Never trust payload.chatId: verify the caller's host-provided chat identity.
+            return (0, scheduler_js_1.chatPageForHost)(typeof request.page === "number" ? request.page : 0, typeof request.limit === "number" ? request.limit : undefined, meta);
         default:
             (0, logger_js_1.logWarn)("ipc", "unknown-action", { action: typeof request.action === "string" ? request.action : "-" });
             return Promise.reject(new Error("unknown skill_distiller action"));

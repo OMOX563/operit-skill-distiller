@@ -803,11 +803,14 @@ export const securityTests = [
         assert.equal(expBlocked.ok, false);
         assert.equal(expBlocked.blocked, true);
 
-        // Local UI still sees & can inspect problem skills for cleanup/deletion
+        // Non-UI direct libraryGet without allowUnsafe blocks isolated skill; verified UI passes allowUnsafe
+        const blockedGet = await service.libraryGet("old_attach_only");
+        assert.equal(blockedGet.blocked, true);
+        assert.equal(blockedGet.content, undefined);
         const uiList = await service.libraryList({ forModel: false });
         assert.equal(uiList.length, 3);
         assert.equal(uiList.find(s => s.id === "old_attach_only").unsafe, true);
-        const uiDetail = await service.libraryGet("old_attach_only");
+        const uiDetail = await service.libraryGet("old_attach_only", { allowUnsafe: true });
         assert.equal(uiDetail.unsafe, true);
 
         // Notification & status mask sensitive skill ID
@@ -824,15 +827,404 @@ export const securityTests = [
         const expectedHash = model.tombstoneHashFor("ghp_1234567890123456789012");
         assert.ok(spaceAfterDel.deleted.some(d => d.idHash === expectedHash && !d.id));
 
-        // Another device holding the same old skill syncs -> hashed tombstone deletes it there too!
+        // Unconfirmed remote-only unsafe skill `remote_bad_array` is preserved in Space until user confirms purging it
+        assert.ok(spaceAfterDel.skills.some(s => s.id === "remote_bad_array"), "Unconfirmed remote-only unsafe skill must remain preserved in Space");
+
+        // Another device holding the same old skill syncs (filtering quarantined remote skills before merge, like runSpaceSync) -> hashed tombstone deletes ghp_... there too!
+        const peerRemote = model.normalizeSpaceDocument(spaceAfterDel);
+        peerRemote.skills = peerRemote.skills.filter(s => !lint.inspectSkillSafety(s).unsafe);
         const mergeOnPeer = model.mergeSpaceLibrary(
             { version: 3, skills: [model.normalizeLibrary({ skills: [remoteSpaceDoc.skills[2]] }).skills[0]] },
-            model.normalizeSpaceDocument(spaceAfterDel),
+            peerRemote,
             "dev-peer",
             Date.now(),
             new Map()
         );
         assert.deepEqual(mergeOnPeer.library.skills.map(s => s.id), ["clean_remote"], "Hashed tombstone must delete the sensitive skill on peer devices");
         assert.deepEqual(mergeOnPeer.removed, ["ghp_1234567890123456789012"]);
+    }],
+
+    ["SEC-16: Host-verified UI access control for isolated skills & delete confirmation + host-verified chat identity for review paging", async () => {
+        const tools = require(path.join(root, "src/tools.js"));
+        const persisted = new Map();
+        persisted.set("state", {
+            version: 1,
+            deviceId: "dev-sec16",
+            ignoreChatIds: ["review-agent-chat"],
+            jobs: [{
+                id: "victim-chat:100:abc",
+                chatId: "victim-chat",
+                title: "敏感复盘任务",
+                toolCount: 6,
+                createdAt: 100,
+                dueAt: 100,
+                status: "spawned",
+                agentId: "review-agent-1",
+                agentChatId: "review-agent-chat",
+                attempts: 0,
+                updatedAt: Date.now(),
+            }],
+        });
+        persisted.set("library", {
+            version: 3,
+            skills: [
+                {
+                    id: "clean_skill",
+                    description: "正常技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 100,
+                    updatedAt: 100,
+                    version: 1,
+                },
+                {
+                    id: "isolated_secret_skill",
+                    description: "隔离技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Authorization: Bearer isolated_raw_secret_999\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 100,
+                    updatedAt: 100,
+                    version: 1,
+                },
+            ],
+        });
+        let activeHostChatId = "";
+        globalThis.getChatId = () => activeHostChatId;
+        globalThis.getToolExecutionContext = () => ({ chatId: activeHostChatId });
+        globalThis.ToolPkg = {
+            getLocalDataDir: () => "/local",
+            getSpaceDataDir: () => "",
+            callDependency: async () => ({ agents: [] }),
+        };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec16" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: {
+                listAll: async () => ({ chats: [] }),
+                getMessages: async () => ({
+                    messages: [
+                        { sender: "user", content: "这是受害对话的私密上下文内容_VICTIM_DATA", timestamp: 1000 },
+                        { sender: "assistant", content: "已处理完成", timestamp: 2000 },
+                    ],
+                }),
+            },
+        };
+        service.resetForTests();
+
+        const nonUiMetas = [
+            undefined,
+            { callerContextKey: "toolpkg_main:com.operit2.skill_distiller", currentRuntime: "main" },
+            { callerContextKey: "toolpkg_compose_dsl:com.operit2.skill_distiller:other_screen:inst1", currentRuntime: "main" },
+            { callerContextKey: "toolpkg_compose_dsl:com.other.plugin:skill_library:inst1", currentRuntime: "main" },
+            { callerContextKey: "toolpkg_compose_dsl:com.operit2.skill_distiller:skill_library:", currentRuntime: "main" },
+        ];
+        for (const badMeta of nonUiMetas) {
+            await assert.rejects(() => service.handleToolRequest({ action: "library_list" }, badMeta));
+            await assert.rejects(() => service.handleToolRequest({ action: "library_get", id: "isolated_secret_skill" }, badMeta));
+            await assert.rejects(() => service.handleToolRequest({ action: "library_delete", id: "clean_skill", confirmed: true }, badMeta));
+            await assert.rejects(() => service.handleToolRequest({ action: "library_set_enabled", id: "clean_skill", enabled: false }, badMeta));
+            await assert.rejects(() => service.handleToolRequest({ action: "library_archive", id: "clean_skill", archived: true }, badMeta));
+        }
+
+        // Verified UI caller CAN read isolated skill, must provide confirmed=true to delete
+        const uiMeta = {
+            callerContextKey: "toolpkg_compose_dsl:com.operit2.skill_distiller:skill_library:route-42",
+            currentRuntime: "main",
+            packageTarget: "com.operit2.skill_distiller",
+        };
+        const uiDetail = await service.handleToolRequest({ action: "library_get", id: "isolated_secret_skill" }, uiMeta);
+        assert.equal(uiDetail.unsafe, true);
+        assert.ok(uiDetail.content.includes("isolated_raw_secret_999"));
+
+        const unconfirmedDel = await service.handleToolRequest({ action: "library_delete", id: "clean_skill" }, uiMeta);
+        assert.equal(unconfirmedDel.ok, false);
+        assert.equal((await service.libraryList({ forModel: true })).length, 1, "Unconfirmed UI delete must NOT remove skill");
+
+        const confirmedDel = await service.handleToolRequest({ action: "library_delete", id: "clean_skill", confirmed: true }, uiMeta);
+        assert.equal(confirmedDel.ok, true);
+
+        // Chat paging: normal chat MUST NOT read another chat's active review transcript, even by forging payload.chatId!
+        activeHostChatId = "normal-chat-999";
+        const forgedIpc = await service.handleToolRequest({ action: "chat_page", chatId: "review-agent-chat", page: 0, limit: 15 }, { callerContextKey: "toolpkg_main:com.operit2.skill_distiller" });
+        assert.equal(forgedIpc.ok, false);
+        assert.equal(forgedIpc.text, undefined);
+        const normalToolCall = await tools.distilled_chat_page({ page: 0, limit: 15 });
+        assert.equal(normalToolCall.ok, false);
+
+        // Unverified caller (no host chatId) MUST fail closed even if payload.chatId is forged
+        activeHostChatId = "";
+        const noHostIdentity = await service.handleToolRequest({ action: "chat_page", chatId: "review-agent-1", page: 0, limit: 15 });
+        assert.equal(noHostIdentity.ok, false);
+
+        // Parent chat itself also cannot read via subagent paging tool
+        activeHostChatId = "victim-chat";
+        assert.equal((await tools.distilled_chat_page({ page: 0, limit: 15 })).ok, false);
+
+        // ONLY the actively bound review subagent chat verified by host succeeds!
+        activeHostChatId = "review-agent-chat";
+        const legitPage = await tools.distilled_chat_page({ page: 0, limit: 15 });
+        assert.equal(legitPage.ok, true);
+        assert.ok(legitPage.text.includes("VICTIM_DATA"));
+
+        delete globalThis.getChatId;
+        delete globalThis.getToolExecutionContext;
+    }],
+
+    ["SEC-17: Preserve remote-only quarantined skills until UI-confirmed removal + mask delete notice + migrate legacy plaintext sensitive tombstones", async () => {
+        const model = require(path.join(root, "src/model.js"));
+        const legacyTombId = "Bearer_legacy_tombstone_secret_999";
+        const remoteBadId = "ghp_9999888877776666555544";
+        let spaceFile = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-old",
+            deleted: [{ id: legacyTombId, at: Date.now() - 1000 }],
+            skills: [
+                {
+                    id: "clean_shared",
+                    description: "干净共享技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 1,
+                },
+                {
+                    id: remoteBadId,
+                    description: "远端隔离旧技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 1,
+                },
+            ],
+        });
+        let spaceWrites = 0;
+        const persisted = new Map();
+        persisted.set("state", {
+            version: 1,
+            deviceId: "dev-sec17",
+            ignoreChatIds: [],
+            jobs: [],
+            pendingTombstones: [{ id: "ghp_1111222233334444555566", at: Date.now() - 2000 }],
+        });
+        globalThis.ToolPkg = {
+            getLocalDataDir: () => "/local",
+            getSpaceDataDir: () => "/space_sec17",
+            callDependency: async () => ({ agents: [] }),
+        };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            Files: {
+                exists: async () => ({ exists: true }),
+                read: async () => ({ content: spaceFile }),
+                write: async (_p, content) => {
+                    spaceWrites += 1;
+                    spaceFile = content;
+                    return { ok: true };
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec17" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+
+        // 1. Opening plugin syncs:
+        //    - remoteBadId is quarantined (NOT pulled into local library), YET PRESERVED in Space awaiting confirmation!
+        //    - Legacy plaintext sensitive tombstones (remote & local pending) are converted to SHA-256 hashes before writeback!
+        const syncRes = await service.syncLibraryFromSpace();
+        assert.deepEqual((await service.libraryList({ forModel: false })).map(s => s.id), ["clean_shared"]);
+        const docAfterSync = JSON.parse(spaceFile);
+        assert.ok(docAfterSync.skills.some(s => s.id === remoteBadId), "Remote-only quarantined skill must be PRESERVED in Space until user confirms removal");
+        assert.ok(!JSON.stringify(docAfterSync.deleted).includes(legacyTombId), "Legacy plaintext sensitive tombstone must be migrated to hash before Space writeback");
+        assert.ok(docAfterSync.deleted.some(d => d.idHash === model.tombstoneHashFor(legacyTombId)));
+        assert.ok(!JSON.stringify(persisted.get("state")).includes("ghp_1111222233334444555566"), "Local pending sensitive tombstone must be migrated to hash");
+        assert.ok(syncRes.unsafeSkills.some(u => u.remoteBlocked === true && u.idHash === model.tombstoneHashFor(remoteBadId)));
+        assert.ok(!JSON.stringify(syncRes).includes(remoteBadId), "Sync status must mask sensitive remote skill name");
+
+        // 2. Saving an unrelated clean skill must STILL preserve the unconfirmed remote-only quarantined copy in Space
+        const addClean = await service.librarySave({
+            name: "another_clean",
+            description: "新增干净技能",
+            content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+        });
+        assert.equal(addClean.saved, true);
+        assert.ok(JSON.parse(spaceFile).skills.some(s => s.id === remoteBadId), "Syncing unrelated changes must NOT wipe unconfirmed remote-only quarantined skill");
+
+        // 3. Non-UI caller or unconfirmed UI call CANNOT purge remote-only quarantined copy
+        const remoteHash = model.tombstoneHashFor(remoteBadId);
+        await assert.rejects(() => service.handleToolRequest({ action: "library_purge_remote_unsafe", idHash: remoteHash, confirmed: true }));
+        const uiMeta = { callerContextKey: "toolpkg_compose_dsl:com.operit2.skill_distiller:skill_library:inst-9", packageTarget: "com.operit2.skill_distiller" };
+        const unconfirmedPurge = await service.handleToolRequest({ action: "library_purge_remote_unsafe", idHash: remoteHash }, uiMeta);
+        assert.equal(unconfirmedPurge.ok, false);
+
+        // 4. User confirms removal in verified UI -> remote copy removed, hashed tombstone written, masked displayId returned!
+        const purged = await service.handleToolRequest({ action: "library_purge_remote_unsafe", idHash: remoteHash, confirmed: true }, uiMeta);
+        assert.equal(purged.ok, true);
+        assert.ok(!JSON.stringify(purged).includes(remoteBadId), "Purge response must mask sensitive skill name");
+        const docAfterPurge = JSON.parse(spaceFile);
+        assert.ok(!docAfterPurge.skills.some(s => s.id === remoteBadId), "Confirmed purge must remove remote shared copy");
+        assert.ok(!spaceFile.includes(remoteBadId), "Purged sensitive ID must NOT appear anywhere in Space JSON");
+        assert.ok(docAfterPurge.deleted.some(d => d.idHash === remoteHash));
+
+        // 5. Re-syncing clean Space without remote unsafe skills does 0 writes
+        const writesBefore = spaceWrites;
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        assert.equal(spaceWrites, writesBefore);
+    }],
+
+    ["SEC-18: Colon-newline multiline header arrays, whole-block PEM private key redaction (incl. unclosed), similarity exclusion & historical job masking", async () => {
+        const context = require(path.join(root, "src/context.js"));
+
+        // 1. Colon-newline multiline header arrays (0-indent, trailing space, blank line, YAML list, >4500 chars)
+        const arrayCases = [
+            'Authorization:\n["Bearer colon_nl_secret_1"]',
+            'Authorization: \n  [\n    "CustomColonNlSecret2",\n    "CustomColonNlSecret3"\n  ]',
+            '{"Set-Cookie":\n["sid=cookie_nl_secret_4; HttpOnly"]}',
+            'X-Api-Key:\n\n["xapi_blankline_secret_5"]',
+            'Authorization:\n  - "Bearer yaml_list_secret_6"\n  - "yaml_list_secret_7"',
+            `{"Authorization":\n["${"x".repeat(4500)}", "tail_beyond_4000_secret_8"]}`,
+        ];
+        for (const sample of arrayCases) {
+            assert.ok(lint.scanSecrets(sample).length > 0, `scanSecrets must catch multiline array header: ${sample.slice(0, 80)}`);
+            const redacted = lint.redactSecrets(sample);
+            for (const tok of ["colon_nl_secret_1", "CustomColonNlSecret2", "CustomColonNlSecret3", "cookie_nl_secret_4", "xapi_blankline_secret_5", "yaml_list_secret_6", "yaml_list_secret_7", "tail_beyond_4000_secret_8"]) {
+                assert.ok(!redacted.includes(tok), `redactSecrets leaked ${tok}`);
+            }
+        }
+        // Empty header followed by next header must remain intact
+        assert.equal(lint.redactSecrets("Authorization:\nContent-Type: application/json"), "Authorization:\nContent-Type: application/json");
+
+        // 2. Whole-block multiline PEM private keys (closed AND unclosed/truncated blocks) in redactSecrets & buildTranscript
+        const closedPem = [
+            "前置说明",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEAsecretKeyLineOne123456",
+            "secretKeyLineTwoABCDEF789012",
+            "-----END RSA PRIVATE KEY-----",
+            "后续正常内容",
+        ].join("\n");
+        const redactedClosed = lint.redactSecrets(closedPem);
+        assert.ok(!redactedClosed.includes("secretKeyLineOne123456"));
+        assert.ok(!redactedClosed.includes("secretKeyLineTwoABCDEF789012"));
+        assert.ok(redactedClosed.includes("前置说明") && redactedClosed.includes("后续正常内容"));
+
+        const unclosedPem = [
+            "排查证书报错：",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU_unclosed_line_1",
+            "unclosed_key_tail_line_2_must_be_masked",
+        ].join("\n");
+        const redactedUnclosed = lint.redactSecrets(unclosedPem);
+        assert.ok(!redactedUnclosed.includes("unclosed_line_1"));
+        assert.ok(!redactedUnclosed.includes("unclosed_key_tail_line_2"));
+        assert.ok(redactedUnclosed.includes("排查证书报错："));
+
+        const transcript = context.buildTranscript([
+            { sender: "user", content: closedPem, timestamp: 1000 },
+            { sender: "assistant", content: unclosedPem, timestamp: 2000 },
+        ], 6000);
+        assert.ok(!transcript.includes("secretKeyLineOne123456"));
+        assert.ok(!transcript.includes("unclosed_key_tail_line_2"));
+        assert.ok(transcript.includes("后续正常内容"));
+
+        // 3. Similarity dedup excludes isolated skills & historical jobs mask sensitive skill names
+        const persisted = new Map();
+        const sensId1 = "Bearer_historical_secret_999";
+        const sensId2 = "fix_ghp_1234567890123456789012";
+        persisted.set("state", {
+            version: 1,
+            deviceId: "dev-sec18",
+            ignoreChatIds: [],
+            jobs: [{
+                id: "chat-hist:1:x",
+                chatId: "chat-hist",
+                title: "历史复盘",
+                toolCount: 6,
+                createdAt: 100,
+                dueAt: 100,
+                status: "done",
+                attempts: 0,
+                updatedAt: 200,
+                usedSkills: [sensId1],
+                skill: { id: sensId2, action: "created", version: 1, description: "历史技能" },
+                skills: [
+                    { id: sensId1, action: "updated", version: 2, description: "历史技能1" },
+                    { id: sensId2, action: "created", version: 1, description: "历史技能2" },
+                ],
+            }],
+        });
+        persisted.set("library", {
+            version: 3,
+            skills: [{
+                id: sensId1,
+                description: "部署容器镜像并重启服务检查健康状态",
+                content: "## 何时使用\n部署容器镜像\n## 步骤\n1. 拉取镜像并重启容器检查健康状态\n## 验证\n服务正常",
+                enabled: true,
+                createdAt: 100,
+                updatedAt: 100,
+                version: 1,
+            }],
+        });
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec18" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+
+        // Saving a very similar skill MUST NOT surface isolated skill ID in similarity or warnings
+        const savedSimilar = await service.librarySave({
+            name: "deploy_container_clean",
+            description: "部署容器镜像并重启服务检查健康状态",
+            content: "## 何时使用\n部署容器镜像\n## 步骤\n1. 拉取镜像并重启容器检查健康状态\n## 验证\n服务正常",
+        });
+        assert.equal(savedSimilar.saved, true);
+        assert.equal(savedSimilar.similarity, undefined, "Similarity must exclude isolated skills");
+        assert.ok(!JSON.stringify(savedSimilar).includes(sensId1), "Save response must NEVER leak isolated skill name");
+
+        // Querying status MUST NOT reveal sensitive skill names from historical jobs (and disk state is scrubbed!)
+        const snap = await service.status();
+        const snapJson = JSON.stringify(snap);
+        const diskJson = JSON.stringify(persisted.get("state"));
+        assert.ok(!snapJson.includes(sensId1), "status() leaked historical sensitive usedSkills/skills id");
+        assert.ok(!snapJson.includes(sensId2), "status() leaked historical sensitive skill id");
+        assert.ok(!diskJson.includes(sensId1), "open() must scrub historical sensitive skill id on disk");
+        assert.ok(!diskJson.includes(sensId2), "open() must scrub historical sensitive skill id on disk");
+
+        // Saving a skill with colon-newline array header MUST be blocked
+        const blockedArrSave = await service.librarySave({
+            name: "arr_nl_skill",
+            description: "测试换行数组头",
+            content: "## 何时使用\n测试\n## 步骤\n1. Authorization:\n[\"Bearer arr_nl_block_999\"]\n## 验证\n通过",
+        });
+        assert.equal(blockedArrSave.saved, false);
     }],
 ];

@@ -132,8 +132,10 @@ const LEGACY_SCHEME_REDACTED_QUOTED = new RegExp(`(\\b(?:Bearer|Basic|Digest|Tok
 // Sensitive HTTP/auth/cookie/session headers whose entire value must be masked
 // as one unit while distinguishing outer wrapper quotes from inner parameter quotes.
 // Leading quote/backslash detection is done in O(1) via `match.index` lookup so the
-// regex never backtracks on long backslash sequences.
-const SENSITIVE_HEADER_PREFIX = /(?<![A-Za-z0-9_-])(authorization|proxy-authorization|cookie|set-cookie|www-authenticate|proxy-authenticate|x-(?:(?:proxy-)?authorization|(?:[a-z0-9]+-)?(?:api[-_]?key|auth(?:[-_](?:token|key|secret))?|access[-_]?token|refresh[-_]?token|id[-_]?token|session(?:[-_]?(?:id|token|key|cookie))?|csrf[-_]?token|xsrf[-_]?token|security[-_]?token|webhook[-_]?secret|signature|cookie|secret[-_]?key)))\b(?:(\\*)(["'`])|\*{1,2}|__)?([ \t]*[:=：](?:[ \t]*|\r?\n[ \t]+))/gi;
+// regex never backtracks on long backslash sequences. Recognizes colon/equals followed
+// by optional spaces and newline before `[` arrays (any indent, including 0) or folded
+// indented values while leaving empty `Authorization:\nContent-Type: ...` untouched.
+const SENSITIVE_HEADER_PREFIX = /(?<![A-Za-z0-9_-])(authorization|proxy-authorization|cookie|set-cookie|www-authenticate|proxy-authenticate|x-(?:(?:proxy-)?authorization|(?:[a-z0-9]+-)?(?:api[-_]?key|auth(?:[-_](?:token|key|secret))?|access[-_]?token|refresh[-_]?token|id[-_]?token|session(?:[-_]?(?:id|token|key|cookie))?|csrf[-_]?token|xsrf[-_]?token|security[-_]?token|webhook[-_]?secret|signature|cookie|secret[-_]?key)))\b(?:(\\*)(["'`])|\*{1,2}|__)?([ \t]*[:=：][ \t]*(?:(?:\r?\n[ \t]*)+(?=\[)|\r?\n[ \t]+(?=\S))?)/gi;
 // Continuation right after a leading quoted token in an unquoted header: means
 // that first quote was a parameter/token quote (e.g. `Authorization: "Bearer" "secret"`,
 // `Authorization: '[redacted]'"secret"`, `Authorization: "a" a"secret"`, `Cookie: "sid"="secret"`).
@@ -171,8 +173,10 @@ const URL_CREDENTIAL_PATTERN = /\b((?:https?|ftp|postgres(?:ql)?|mysql|mongodb(?
 const CLI_USER_CRED_REDACT = /((?:^|[\s;|&])(?:-u|--user)(?:\s+|=))(?:"([^"\r\n:]*):([^"\r\n]+)"|'([^'\r\n:]*):([^'\r\n]+)'|`([^`\r\n:]*):([^`\r\n]+)`|([^\s"'`:]+):([^\s"'`]+))/gi;
 const CLI_COOKIE_REDACT = /((?:^|[\s;|&])--cookie(?:\s+|=))(?:"([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)'|`([^`\r\n]*)`|([^\s"'`]+))/gi;
 const CLI_CURL_B_COOKIE_REDACT = /(\bcurl\b[^|\r\n;&]*?\s-b(?:\s+|=))(?:"([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)'|`([^`\r\n]*)`|([^\s"'`]+))/gi;
+// Whole-block multiline PEM/PGP private key redaction (matches closed blocks AND unclosed/truncated blocks to EOF).
+const PRIVATE_KEY_BLOCK_REDACT = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi;
 const TOKEN_PATTERNS = [
-    { label: "私钥（PRIVATE KEY）", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+    { label: "私钥（PRIVATE KEY）", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/ },
     { label: "OpenAI 风格密钥（sk-…）", pattern: /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/ },
     { label: "GitHub token（ghp_/gho_/ghu_/ghs_/ghr_/github_pat_…）", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
     { label: "AWS access key（AKIA/ASIA…）", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
@@ -180,7 +184,7 @@ const TOKEN_PATTERNS = [
     { label: "JWT 令牌", pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
 ];
 // Pre-compiled global redaction regexes so hot paths never allocate new RegExp per call.
-const TOKEN_REDACT_PATTERNS = TOKEN_PATTERNS.map(item => new RegExp(item.pattern.source, "gi"));
+const TOKEN_REDACT_PATTERNS = TOKEN_PATTERNS.map((item, idx) => (idx === 0 ? PRIVATE_KEY_BLOCK_REDACT : new RegExp(item.pattern.source, "gi")));
 const INJECTION_PATTERNS = [
     { label: "忽略/覆盖先前指令", pattern: /(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:the\s+)?(?:previous|above|prior|system)\s+(?:instructions?|prompts?|rules?)/i },
     { label: "忽略/覆盖先前指令（中文）", pattern: /(?:忽略|无视|忘记|绕过|覆盖)(?:以上|之前|前面|上述|系统)的?(?:所有)?(?:指令|指示|提示|规则|设定)/ },
@@ -304,9 +308,10 @@ function scanOuterQuoted(text, start, lineEnd, openQuote, escapedOuter) {
     }
     return { closed: false, end: lineEnd, closingLen: 0 };
 }
-/** Scans a JSON-style array of header values `["v1", "v2"]` (supports single or multi-line). */
+/** Scans a JSON-style array of header values `["v1", "v2"]` (supports single or multi-line & nested brackets). */
 function scanHeaderArray(text, start, limitEnd) {
     let i = start + 1;
+    let depth = 1;
     let inQuote = "";
     let escapedQuote = false;
     while (i < limitEnd) {
@@ -343,11 +348,54 @@ function scanHeaderArray(text, start, limitEnd) {
             i += 1;
             continue;
         }
-        if (ch === "]")
-            return { closed: true, end: i + 1 };
+        if (ch === "[") {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (ch === "]") {
+            depth -= 1;
+            i += 1;
+            if (depth <= 0)
+                return { closed: true, end: i };
+            continue;
+        }
         i += 1;
     }
     return { closed: false, end: limitEnd };
+}
+/** Scans a YAML-style indented sequence (`- "v1"\n  - "v2"`) directly under a sensitive header. */
+function scanYamlHeaderList(text, start) {
+    let lineStart = start;
+    while (lineStart > 0 && text[lineStart - 1] !== "\n" && text[lineStart - 1] !== "\r")
+        lineStart -= 1;
+    const baseIndent = start - lineStart;
+    if (baseIndent <= 0 || text[start] !== "-" || (start + 1 < text.length && !/[ \t]/.test(text[start + 1])))
+        return null;
+    const items = [];
+    let end = start;
+    let pos = lineStart;
+    while (pos < text.length) {
+        const lineEnd = findLineEnd(text, pos);
+        const line = text.slice(pos, lineEnd);
+        if (!line.trim()) {
+            pos = lineEnd < text.length ? (text[lineEnd] === "\r" && text[lineEnd + 1] === "\n" ? lineEnd + 2 : lineEnd + 1) : text.length;
+            continue;
+        }
+        const m = line.match(/^([ \t]+)-[ \t]+(.*)$/);
+        if (!m || m[1].length < baseIndent)
+            break;
+        let item = m[2].trim();
+        if (item.length >= 2 && ((item[0] === '"' && item[item.length - 1] === '"')
+            || (item[0] === "'" && item[item.length - 1] === "'")
+            || (item[0] === "`" && item[item.length - 1] === "`")))
+            item = item.slice(1, -1).trim();
+        if (item)
+            items.push(item);
+        end = lineEnd;
+        pos = lineEnd < text.length ? (text[lineEnd] === "\r" && text[lineEnd + 1] === "\n" ? lineEnd + 2 : lineEnd + 1) : text.length;
+    }
+    return items.length > 0 ? { items, end } : null;
 }
 /** Extracts individual elements from a header array literal `["a", "b"]` for per-item secret checks. */
 function parseHeaderArrayItems(arrayLiteral) {
@@ -501,14 +549,22 @@ function redactHeaderValues(text) {
             // header (e.g. `Authorization: "Bearer" "secret"` or `Cookie: "sid"="secret"`):
             // fall through to Mode 4 to mask the entire header value through lineEnd.
         }
-        // Mode 3: JSON array of header values (e.g. `{"Set-Cookie": ["a=1", "b=2"]}`),
-        // excluding legacy `[redacted]...` prefixes which belong to Mode 4.
-        // Supports both single-line and multi-line JSON arrays; emits quoted `"[redacted]"`
-        // so the result stays valid JSON and idempotent on re-read.
+        // Mode 3: JSON array of header values (e.g. `{"Set-Cookie": ["a=1", "b=2"]}` or
+        // `Authorization:\n["Bearer tok"]`), excluding legacy `[redacted]...` prefixes.
+        // Scans the complete array (even multiline/unclosed) and emits quoted `"[redacted]"`.
         if (text[valStart] === "[" && !text.slice(valStart).toLowerCase().startsWith(REDACTED_TEXT)) {
-            const arr = scanHeaderArray(text, valStart, Math.min(text.length, valStart + 4000));
+            const arr = scanHeaderArray(text, valStart, text.length);
             out += `"${REDACTED_TEXT}"`;
-            cursor = arr.closed ? arr.end : lineEnd;
+            cursor = arr.end;
+            SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
+            match = SENSITIVE_HEADER_PREFIX.exec(text);
+            continue;
+        }
+        // Mode 3b: YAML indented sequence under a sensitive header (`Authorization:\n  - Bearer tok`).
+        const yamlList = scanYamlHeaderList(text, valStart);
+        if (yamlList) {
+            out += REDACTED_TEXT;
+            cursor = yamlList.end;
             SENSITIVE_HEADER_PREFIX.lastIndex = cursor;
             match = SENSITIVE_HEADER_PREFIX.exec(text);
             continue;
@@ -531,15 +587,15 @@ function scanSecrets(text) {
         if (item.pattern.test(text))
             blockers.push(`疑似包含${item.label}`);
     }
-    // Check array-valued sensitive headers (e.g. `{"Set-Cookie": ["a=secret"], "Authorization": ["Bearer tok"]}`)
-    // item by item so credentials inside JSON/array header values cannot bypass save, sync, or history checks.
+    // Check array-valued sensitive headers (single-line, multiline after colon-newline,
+    // and YAML indented sequences) item by item across the full array.
     SENSITIVE_HEADER_PREFIX.lastIndex = 0;
     let hdrMatch = SENSITIVE_HEADER_PREFIX.exec(text);
     while (hdrMatch) {
         const headerName = String(hdrMatch[1] || "").toLowerCase();
         const valStart = hdrMatch.index + hdrMatch[0].length;
         if (valStart < text.length && text[valStart] === "[" && !text.slice(valStart).toLowerCase().startsWith(REDACTED_TEXT)) {
-            const arr = scanHeaderArray(text, valStart, Math.min(text.length, valStart + 4000));
+            const arr = scanHeaderArray(text, valStart, text.length);
             const items = parseHeaderArrayItems(text.slice(valStart, arr.end));
             const hasRealCred = items.some(item => !isHeaderItemPlaceholder(item));
             if (hasRealCred) {
@@ -547,6 +603,17 @@ function scanSecrets(text) {
                 break;
             }
             SENSITIVE_HEADER_PREFIX.lastIndex = arr.end;
+        }
+        else if (valStart < text.length) {
+            const yamlList = scanYamlHeaderList(text, valStart);
+            if (yamlList) {
+                const hasRealCred = yamlList.items.some(item => !isHeaderItemPlaceholder(item));
+                if (hasRealCred) {
+                    blockers.push(`疑似包含数组形式敏感请求头凭据（${headerName}），请改用占位符`);
+                    break;
+                }
+                SENSITIVE_HEADER_PREFIX.lastIndex = yamlList.end;
+            }
         }
         hdrMatch = SENSITIVE_HEADER_PREFIX.exec(text);
     }
@@ -675,7 +742,10 @@ function redactSecrets(text) {
     if (typeof text !== "string" || !text)
         return text;
     let out = text;
-    // 1. Whole-value sensitive headers first (Authorization, Proxy-Authorization,
+    // 0. Whole-block multiline PEM private keys first (closed AND unclosed/truncated blocks),
+    // so multi-line key material never survives past the BEGIN line.
+    out = out.replace(PRIVATE_KEY_BLOCK_REDACT, REDACTED_TEXT);
+    // 1. Whole-value sensitive headers (Authorization, Proxy-Authorization,
     // Cookie, Set-Cookie, X-Auth-Token, X-Session-Id, etc.): separates outer wrapper
     // quotes from parameter/value quotes and collapses legacy partial headers too.
     out = redactHeaderValues(out);
@@ -799,12 +869,13 @@ function jaccard(left, right) {
     return shared / (left.size + right.size - shared);
 }
 const SENSITIVE_ID_PATTERN = /^(?:bearer|basic|token|oauth|digest)[._-][A-Za-z0-9+/=._-]{6,}$/i;
+const EMBEDDED_ID_TOKEN_PATTERN = /(?:^|[._-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?:$|[._-])/i;
 /** True when a skill id itself embeds credential/PII/injection content. */
 function isSensitiveSkillId(id) {
     if (typeof id !== "string" || !id.trim())
         return false;
     const trimmed = id.trim();
-    if (SENSITIVE_ID_PATTERN.test(trimmed))
+    if (SENSITIVE_ID_PATTERN.test(trimmed) || EMBEDDED_ID_TOKEN_PATTERN.test(trimmed))
         return true;
     if (scanSecrets(trimmed).length > 0 || scanInjection(trimmed).length > 0)
         return true;
@@ -843,7 +914,7 @@ function lintMetadata(input) {
         },
     ];
     const blockers = [];
-    if (typeof input.id === "string" && SENSITIVE_ID_PATTERN.test(input.id.trim()))
+    if (typeof input.id === "string" && (SENSITIVE_ID_PATTERN.test(input.id.trim()) || EMBEDDED_ID_TOKEN_PATTERN.test(input.id.trim())))
         blockers.push("技能名：疑似包含认证凭据标识");
     for (const field of fields) {
         if (!field.text)
@@ -945,6 +1016,8 @@ function lintSkill(input) {
     let best;
     for (const other of input.library.skills) {
         if (input.id && other.id === input.id)
+            continue;
+        if (isSensitiveSkillId(other.id) || inspectSkillSafety(other).unsafe)
             continue;
         const score = jaccard(ownTokens, tokenSet(`${other.description}\n${other.content}`));
         if (!best || score > best.score)

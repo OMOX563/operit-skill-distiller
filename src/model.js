@@ -1078,108 +1078,733 @@ function renderSkillMarkdown(skill) {
     frontmatter.push("---");
     return `${frontmatter.join("\n")}\n\n${skill.content.trim()}\n`;
 }
-function unquoteYaml(raw) {
-    const trimmed = raw.trim();
-    if (trimmed.length >= 2 && trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"') {
-        try {
-            return JSON.parse(trimmed);
-        }
-        catch {
-            return trimmed.slice(1, -1);
-        }
-    }
-    if (trimmed.length >= 2 && trimmed[0] === "'" && trimmed[trimmed.length - 1] === "'") {
-        return trimmed.slice(1, -1).replace(/''/g, "'");
-    }
-    return trimmed;
-}
-function parseYamlInlineList(raw) {
-    const inner = raw.trim().slice(1, -1).trim();
-    if (!inner)
-        return [];
-    const items = [];
-    let current = "";
-    let quote = "";
-    for (let i = 0; i < inner.length; i++) {
-        const ch = inner[i];
-        if (quote) {
-            if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
-                current += ch + inner[i + 1];
+function stripYamlLineComment(raw) {
+    let inQuote = "";
+    for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (inQuote) {
+            if (inQuote === '"' && ch === "\\" && i + 1 < raw.length) {
                 i += 1;
                 continue;
             }
-            if (ch === quote)
-                quote = "";
-            current += ch;
+            if (inQuote === "'" && ch === "'" && raw[i + 1] === "'") {
+                i += 1;
+                continue;
+            }
+            if (ch === inQuote)
+                inQuote = "";
             continue;
         }
         if (ch === '"' || ch === "'") {
-            quote = ch;
-            current += ch;
+            inQuote = ch;
             continue;
         }
-        if (ch === ",") {
-            const val = unquoteYaml(current);
-            if (val)
-                items.push(val);
-            current = "";
-            continue;
+        if (ch === "#" && (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t")) {
+            return raw.slice(0, i).replace(/[ \t]+$/, "");
         }
-        current += ch;
     }
-    const tail = unquoteYaml(current);
-    if (tail)
-        items.push(tail);
-    return items;
+    return raw.replace(/[ \t]+$/, "");
 }
-function foldYamlLines(lines) {
-    const out = [];
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (i === 0) {
-            out.push(line);
+function checkYamlTrailingComment(rest) {
+    const trimmed = rest.replace(/^[ \t]+/, "");
+    if (!trimmed)
+        return true;
+    // In YAML 1.2 a trailing comment after a closing token MUST be separated by whitespace.
+    return rest.length > trimmed.length && trimmed.startsWith("#");
+}
+function parseYamlDoubleQuoted(raw, fieldLabel) {
+    // raw starts with '"' and may span multiple lines.
+    let out = "";
+    let i = 1;
+    while (i < raw.length) {
+        const ch = raw[i];
+        if (ch === '"') {
+            if (!checkYamlTrailingComment(raw.slice(i + 1)))
+                return { error: `frontmatter 双引号标量末尾含非法内容（字段 ${fieldLabel}）` };
+            return { value: out };
+        }
+        if (ch === "\\") {
+            if (i + 1 >= raw.length)
+                return { error: `frontmatter 双引号标量转义不完整（字段 ${fieldLabel}）` };
+            const esc = raw[i + 1];
+            if (esc === "\n") {
+                // Escaped line break: swallow newline and leading whitespace on next line.
+                i += 2;
+                while (i < raw.length && (raw[i] === " " || raw[i] === "\t"))
+                    i += 1;
+                continue;
+            }
+            const simple = {
+                "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v",
+                f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+                N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029",
+            };
+            if (Object.prototype.hasOwnProperty.call(simple, esc)) {
+                out += simple[esc];
+                i += 2;
+                continue;
+            }
+            if (esc === "x" || esc === "u" || esc === "U") {
+                const hexLen = esc === "x" ? 2 : (esc === "u" ? 4 : 8);
+                const hex = raw.slice(i + 2, i + 2 + hexLen);
+                if (hex.length !== hexLen || !/^[0-9a-fA-F]+$/.test(hex))
+                    return { error: `frontmatter 双引号标量含非法转义 \\${esc}${hex}（字段 ${fieldLabel}）` };
+                const cp = parseInt(hex, 16);
+                if (cp > 0x10ffff)
+                    return { error: `frontmatter 双引号标量含非法 Unicode 码点（字段 ${fieldLabel}）` };
+                out += String.fromCodePoint(cp);
+                i += 2 + hexLen;
+                continue;
+            }
+            return { error: `frontmatter 双引号标量含非法转义 \\${esc}（字段 ${fieldLabel}）` };
+        }
+        if (ch === "\n") {
+            // YAML 1.2 double-quoted line folding: trim trailing spaces before newline,
+            // count blank lines, trim leading spaces on next line.
+            out = out.replace(/[ \t]+$/, "");
+            let nlCount = 0;
+            while (i < raw.length && (raw[i] === "\n" || raw[i] === " " || raw[i] === "\t")) {
+                if (raw[i] === "\n")
+                    nlCount += 1;
+                i += 1;
+            }
+            out += nlCount > 1 ? "\n".repeat(nlCount - 1) : " ";
             continue;
         }
-        const prev = lines[i - 1];
-        if (line === "") {
-            out.push("\n");
+        out += ch;
+        i += 1;
+    }
+    return { error: `frontmatter 引号未闭合（字段 ${fieldLabel}）` };
+}
+function parseYamlSingleQuoted(raw, fieldLabel) {
+    let out = "";
+    let i = 1;
+    while (i < raw.length) {
+        const ch = raw[i];
+        if (ch === "'") {
+            if (raw[i + 1] === "'") {
+                out += "'";
+                i += 2;
+                continue;
+            }
+            if (!checkYamlTrailingComment(raw.slice(i + 1)))
+                return { error: `frontmatter 单引号标量末尾含非法内容（字段 ${fieldLabel}）` };
+            return { value: out };
         }
-        else if (prev === "") {
-            out.push(line);
+        if (ch === "\n") {
+            out = out.replace(/[ \t]+$/, "");
+            let nlCount = 0;
+            while (i < raw.length && (raw[i] === "\n" || raw[i] === " " || raw[i] === "\t")) {
+                if (raw[i] === "\n")
+                    nlCount += 1;
+                i += 1;
+            }
+            out += nlCount > 1 ? "\n".repeat(nlCount - 1) : " ";
+            continue;
+        }
+        out += ch;
+        i += 1;
+    }
+    return { error: `frontmatter 引号未闭合（字段 ${fieldLabel}）` };
+}
+function findClosingQuotedIndex(text, quote) {
+    let i = 1;
+    while (i < text.length) {
+        const ch = text[i];
+        if (quote === '"') {
+            if (ch === "\\") {
+                i += 2;
+                continue;
+            }
+            if (ch === '"')
+                return i;
         }
         else {
-            out.push(" " + line);
+            if (ch === "'") {
+                if (text[i + 1] === "'") {
+                    i += 2;
+                    continue;
+                }
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+function validatePlainScalar(value, fieldLabel) {
+    if (!value)
+        return null;
+    const first = value[0];
+    if (first === "@" || first === "`" || first === "%" || first === "," || first === "]" || first === "}" || first === "[" || first === "{" || first === "!" || first === "&" || first === "*") {
+        return `frontmatter 标量以保留符号「${first}」开头，请用引号包裹（字段 ${fieldLabel}）`;
+    }
+    if (/^(?:[-?:])(?:[ \t]|$)/.test(value)) {
+        return `frontmatter 标量格式非法（字段 ${fieldLabel}）`;
+    }
+    // In standard YAML 1.2, `: ` (or trailing `:`) inside an unquoted plain scalar is a mapping syntax error.
+    if (/:(?:[ \t]|$)/.test(value)) {
+        return `frontmatter 普通文本包含未加引号的冒号分隔符，请改用引号或块标量（字段 ${fieldLabel}）`;
+    }
+    return null;
+}
+function parseYamlFlowValue(src, pos, fieldLabel, depth) {
+    if (depth > 8)
+        return { error: `frontmatter 嵌套层级过深（字段 ${fieldLabel}）` };
+    const skipWs = () => {
+        while (pos < src.length) {
+            if (src[pos] === " " || src[pos] === "\t" || src[pos] === "\n" || src[pos] === "\r") {
+                pos += 1;
+                continue;
+            }
+            if (src[pos] === "#" && (pos === 0 || src[pos - 1] === " " || src[pos - 1] === "\t" || src[pos - 1] === "\n")) {
+                while (pos < src.length && src[pos] !== "\n")
+                    pos += 1;
+                continue;
+            }
+            break;
+        }
+    };
+    skipWs();
+    if (pos >= src.length)
+        return { error: `frontmatter 流式结构意外结束（字段 ${fieldLabel}）` };
+    const ch = src[pos];
+    if (ch === "[") {
+        pos += 1;
+        const arr = [];
+        skipWs();
+        if (pos < src.length && src[pos] === "]")
+            return { value: arr, next: pos + 1 };
+        while (pos < src.length) {
+            const item = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+            if (item.error)
+                return item;
+            arr.push(item.value);
+            pos = item.next;
+            skipWs();
+            if (pos < src.length && src[pos] === ",") {
+                pos += 1;
+                skipWs();
+                if (pos < src.length && src[pos] === "]")
+                    return { value: arr, next: pos + 1 };
+                continue;
+            }
+            if (pos < src.length && src[pos] === "]")
+                return { value: arr, next: pos + 1 };
+            return { error: `frontmatter 列表缺少逗号或右括号（字段 ${fieldLabel}）` };
+        }
+        return { error: `frontmatter 列表未闭合（字段 ${fieldLabel}）` };
+    }
+    if (ch === "{") {
+        pos += 1;
+        const obj = {};
+        skipWs();
+        if (pos < src.length && src[pos] === "}")
+            return { value: obj, next: pos + 1 };
+        while (pos < src.length) {
+            const keyRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+            if (keyRes.error)
+                return keyRes;
+            if (typeof keyRes.value !== "string" || !keyRes.value.trim())
+                return { error: `frontmatter 流式映射键非法（字段 ${fieldLabel}）` };
+            pos = keyRes.next;
+            skipWs();
+            if (pos >= src.length || src[pos] !== ":")
+                return { error: `frontmatter 流式映射缺少冒号（字段 ${fieldLabel}）` };
+            pos += 1;
+            const valRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+            if (valRes.error)
+                return valRes;
+            obj[keyRes.value.trim()] = valRes.value;
+            pos = valRes.next;
+            skipWs();
+            if (pos < src.length && src[pos] === ",") {
+                pos += 1;
+                skipWs();
+                if (pos < src.length && src[pos] === "}")
+                    return { value: obj, next: pos + 1 };
+                continue;
+            }
+            if (pos < src.length && src[pos] === "}")
+                return { value: obj, next: pos + 1 };
+            return { error: `frontmatter 流式映射缺少逗号或右大括号（字段 ${fieldLabel}）` };
+        }
+        return { error: `frontmatter 流式映射未闭合（字段 ${fieldLabel}）` };
+    }
+    if (ch === '"' || ch === "'") {
+        const closeRel = findClosingQuotedIndex(src.slice(pos), ch);
+        if (closeRel < 0)
+            return { error: `frontmatter 引号未闭合（字段 ${fieldLabel}）` };
+        const slice = src.slice(pos, pos + closeRel + 1);
+        const parsed = ch === '"' ? parseYamlDoubleQuoted(slice, fieldLabel) : parseYamlSingleQuoted(slice, fieldLabel);
+        if (parsed.error)
+            return parsed;
+        return { value: parsed.value, next: pos + closeRel + 1 };
+    }
+    // Plain flow scalar stops at `,`, `]`, `}`, or `:` followed by whitespace/flow-indicator/EOF.
+    let end = pos;
+    while (end < src.length) {
+        const c = src[end];
+        if (c === "," || c === "]" || c === "}" || c === "[" || c === "{" || c === "\n")
+            break;
+        if (c === "#" && end > pos && (src[end - 1] === " " || src[end - 1] === "\t"))
+            break;
+        if (c === ":" && (end + 1 >= src.length || /[ \t\n,\]\}]/.test(src[end + 1])))
+            break;
+        end += 1;
+    }
+    const text = src.slice(pos, end).trim();
+    if (!text)
+        return { error: `frontmatter 流式元素为空或语法错误（字段 ${fieldLabel}）` };
+    const plainErr = validatePlainScalar(text, fieldLabel);
+    if (plainErr)
+        return { error: plainErr };
+    return { value: text, next: end };
+}
+function findFlowEnd(text) {
+    let depth = 0;
+    let inQuote = "";
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuote) {
+            if (inQuote === '"' && ch === "\\") {
+                i += 1;
+                continue;
+            }
+            if (inQuote === "'" && ch === "'" && text[i + 1] === "'") {
+                i += 1;
+                continue;
+            }
+            if (ch === inQuote)
+                inQuote = "";
+            continue;
+        }
+        if (ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t" || text[i - 1] === "\n")) {
+            while (i < text.length && text[i] !== "\n")
+                i += 1;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            inQuote = ch;
+            continue;
+        }
+        if (ch === "[" || ch === "{")
+            depth += 1;
+        else if (ch === "]" || ch === "}") {
+            depth -= 1;
+            if (depth === 0)
+                return i;
+            if (depth < 0)
+                return -2;
         }
     }
-    return out.join("").replace(/\n{2,}/g, "\n").trim();
+    return -1;
 }
-function isClosedQuotedScalar(raw) {
-    if (raw.length < 2)
-        return false;
-    const q = raw[0];
-    if (q === '"') {
-        if (raw[raw.length - 1] !== '"')
-            return false;
-        let bs = 0;
-        for (let i = raw.length - 2; i >= 1 && raw[i] === "\\"; i--)
-            bs += 1;
-        return bs % 2 === 0;
+function foldYamlBlockLines(entries) {
+    // entries: Array<{ text: string, moreIndented: boolean }>
+    let out = "";
+    for (let i = 0; i < entries.length; i++) {
+        const cur = entries[i];
+        if (i === 0) {
+            out += cur.text;
+            continue;
+        }
+        const prev = entries[i - 1];
+        if (cur.text === "") {
+            out += "\n";
+        }
+        else if (prev.text === "") {
+            // One blank line separates paragraphs -> single \n; extra blank lines add more \n.
+            out += cur.text;
+        }
+        else if (cur.moreIndented || prev.moreIndented) {
+            out += "\n" + cur.text;
+        }
+        else {
+            out += " " + cur.text;
+        }
     }
-    if (q === "'") {
-        if (raw[raw.length - 1] !== "'")
-            return false;
-        let sq = 0;
-        for (let i = raw.length - 2; i >= 1 && raw[i] === "'"; i--)
-            sq += 1;
-        return sq % 2 === 0;
+    return out;
+}
+function parseYamlKeyLine(trimmed) {
+    if (!trimmed)
+        return null;
+    if (trimmed[0] === '"' || trimmed[0] === "'") {
+        const closeIdx = findClosingQuotedIndex(trimmed, trimmed[0]);
+        if (closeIdx < 0)
+            return null;
+        const after = trimmed.slice(closeIdx + 1);
+        const colonMatch = after.match(/^[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
+        if (!colonMatch)
+            return null;
+        const parsedKey = trimmed[0] === '"'
+            ? parseYamlDoubleQuoted(trimmed.slice(0, closeIdx + 1), "key")
+            : parseYamlSingleQuoted(trimmed.slice(0, closeIdx + 1), "key");
+        if (parsedKey.error || !parsedKey.value.trim())
+            return null;
+        return { key: parsedKey.value.trim(), rest: colonMatch[1] ?? "" };
     }
-    return false;
+    const kv = trimmed.match(/^([A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
+    if (!kv)
+        return null;
+    return { key: kv[1].trim(), rest: kv[2] ?? "" };
+}
+function parseYamlFrontmatter(headerText) {
+    const rawLines = headerText.split("\n");
+    const lineCount = rawLines.length;
+    const indentInfo = (idx) => {
+        const line = rawLines[idx];
+        let spaces = 0;
+        while (spaces < line.length && line[spaces] === " ")
+            spaces += 1;
+        const hasTabIndent = spaces < line.length && line[spaces] === "\t";
+        const content = line.slice(spaces).replace(/[ \t]+$/, "");
+        const isBlankOrComment = !content || content.startsWith("#");
+        return { spaces, hasTabIndent, content, isBlankOrComment, raw: line };
+    };
+    const nextMeaningful = (from) => {
+        let idx = from;
+        while (idx < lineCount) {
+            const info = indentInfo(idx);
+            if (!info.isBlankOrComment)
+                return { idx, info };
+            idx += 1;
+        }
+        return null;
+    };
+    const parseValueFromRest = (restRaw, startIdx, parentIndent, fieldLabel, depth) => {
+        const restTrim = restRaw.trim();
+        // Reject unsupported YAML tags, anchors, aliases.
+        if (/^(?:![A-Za-z0-9_!-]*|&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)(?:[ \t]|$)/.test(restTrim)) {
+            return { error: `frontmatter 包含暂不支持的 YAML 标签/锚点语法（字段 ${fieldLabel}）` };
+        }
+        // 1. Block scalar (`|`, `>`, with optional chomp `[+-]` and indent `[1-9]` in either order, + optional ` # comment`).
+        if (/^[|>]/.test(restTrim)) {
+            const bh = restTrim.match(/^([|>])(?:([1-9])([+-])?|([+-])([1-9])?)?(?:[ \t]+#.*)?$/);
+            if (!bh)
+                return { error: `frontmatter 块标量头格式非法（字段 ${fieldLabel}：${restTrim}）` };
+            const style = bh[1];
+            const explicitIndent = Number(bh[2] || bh[5] || 0);
+            const chomp = bh[3] || bh[4] || "";
+            const blockIndent = explicitIndent > 0 ? parentIndent + explicitIndent : 0;
+            let detectedIndent = blockIndent;
+            let maxLeadingBlankSpaces = 0;
+            const entries = [];
+            let i = startIdx;
+            while (i + 1 < lineCount) {
+                const nextRaw = rawLines[i + 1];
+                let sp = 0;
+                while (sp < nextRaw.length && nextRaw[sp] === " ")
+                    sp += 1;
+                const restLine = nextRaw.slice(sp);
+                if (!restLine.trim()) {
+                    if (detectedIndent === 0)
+                        maxLeadingBlankSpaces = Math.max(maxLeadingBlankSpaces, nextRaw.length);
+                    entries.push({ text: "", moreIndented: false, rawSpaces: nextRaw.length });
+                    i += 1;
+                    continue;
+                }
+                if (restLine[0] === "\t") {
+                    if (detectedIndent === 0 || sp < detectedIndent)
+                        return { error: `frontmatter 第 ${i + 2} 行块文本使用了 Tab 缩进，请改用空格（字段 ${fieldLabel}）` };
+                }
+                if (detectedIndent === 0) {
+                    if (sp <= parentIndent)
+                        break;
+                    if (maxLeadingBlankSpaces > sp)
+                        return { error: `frontmatter 第 ${i + 2} 行块标量缩进少于前导空行空格数（字段 ${fieldLabel}）` };
+                    detectedIndent = sp;
+                }
+                if (sp < detectedIndent) {
+                    if (sp > parentIndent)
+                        return { error: `frontmatter 第 ${i + 2} 行块标量缩进不一致（字段 ${fieldLabel}）` };
+                    break;
+                }
+                const text = nextRaw.slice(detectedIndent);
+                entries.push({ text, moreIndented: sp > detectedIndent, rawSpaces: sp });
+                i += 1;
+            }
+            // Strip trailing blank entries according to YAML chomping rules.
+            let trailingBlanks = 0;
+            while (entries.length > 0 && entries[entries.length - 1].text === "") {
+                entries.pop();
+                trailingBlanks += 1;
+            }
+            let joined = style === ">"
+                ? foldYamlBlockLines(entries)
+                : entries.map(e => e.text).join("\n");
+            if (chomp === "+")
+                joined += "\n".repeat(trailingBlanks + (entries.length > 0 ? 1 : 0));
+            else if (chomp === "" && entries.length > 0)
+                joined += "\n";
+            return { value: chomp === "+" ? joined : joined.trim(), nextIdx: i };
+        }
+        // 2. Flow collection (`[...]` or `{...}`, single or multi-line, optional trailing `# comment`).
+        if (restTrim.startsWith("[") || restTrim.startsWith("{")) {
+            let combined = restTrim;
+            let i = startIdx;
+            let closeAt = findFlowEnd(combined);
+            while (closeAt === -1 && i + 1 < lineCount) {
+                const nextInfo = indentInfo(i + 1);
+                if (nextInfo.hasTabIndent)
+                    return { error: `frontmatter 第 ${i + 2} 行包含 Tab 缩进（字段 ${fieldLabel}）` };
+                if (!nextInfo.isBlankOrComment && nextInfo.spaces <= parentIndent)
+                    break;
+                combined += "\n" + rawLines[i + 1];
+                i += 1;
+                closeAt = findFlowEnd(combined);
+            }
+            if (closeAt < 0)
+                return { error: `frontmatter 流式集合未闭合或括号不匹配（字段 ${fieldLabel}）` };
+            if (!checkYamlTrailingComment(combined.slice(closeAt + 1)))
+                return { error: `frontmatter 流式集合末尾含非法内容（字段 ${fieldLabel}）` };
+            const parsed = parseYamlFlowValue(combined.slice(0, closeAt + 1), 0, fieldLabel, depth + 1);
+            if (parsed.error)
+                return parsed;
+            return { value: parsed.value, nextIdx: i };
+        }
+        // 3. Single- or multi-line quoted scalar (`"..."` or `'...'`), optional trailing `# comment`.
+        if (restTrim.startsWith('"') || restTrim.startsWith("'")) {
+            const q = restTrim[0];
+            let combined = restTrim;
+            let i = startIdx;
+            let closeAt = findClosingQuotedIndex(combined, q);
+            while (closeAt < 0 && i + 1 < lineCount) {
+                const nextInfo = indentInfo(i + 1);
+                if (nextInfo.hasTabIndent)
+                    return { error: `frontmatter 第 ${i + 2} 行包含 Tab 缩进（字段 ${fieldLabel}）` };
+                if (!nextInfo.isBlankOrComment && nextInfo.spaces <= parentIndent)
+                    break;
+                combined += "\n" + (nextInfo.content ? rawLines[i + 1] : "");
+                i += 1;
+                closeAt = findClosingQuotedIndex(combined, q);
+            }
+            if (closeAt < 0)
+                return { error: `frontmatter 引号未闭合（字段 ${fieldLabel}）` };
+            const parsed = q === '"' ? parseYamlDoubleQuoted(combined, fieldLabel) : parseYamlSingleQuoted(combined, fieldLabel);
+            if (parsed.error)
+                return parsed;
+            return { value: parsed.value, nextIdx: i };
+        }
+        // 4. Empty value (or comment-only after colon): inspect nested block below.
+        const withoutComment = stripYamlLineComment(restTrim);
+        if (!withoutComment) {
+            const look = nextMeaningful(startIdx + 1);
+            if (!look)
+                return { value: "", nextIdx: startIdx };
+            if (look.info.hasTabIndent)
+                return { error: `frontmatter 第 ${look.idx + 1} 行使用了 Tab 缩进（字段 ${fieldLabel}）` };
+            // YAML allows sequence `- item` at same indent as parent mapping key or indented deeper.
+            const isSeq = /^-(?:[ \t]+.*|[ \t]*)$/.test(look.info.content);
+            if (isSeq && look.info.spaces >= parentIndent) {
+                const seq = parseBlockSequence(look.idx, look.info.spaces, fieldLabel, depth + 1);
+                if (seq.error)
+                    return seq;
+                return { value: seq.value, nextIdx: seq.nextIdx };
+            }
+            if (look.info.spaces <= parentIndent)
+                return { value: "", nextIdx: startIdx };
+            // Indented block mapping?
+            if (parseYamlKeyLine(look.info.content)) {
+                const map = parseBlockMapping(look.idx, look.info.spaces, depth + 1);
+                if (map.error)
+                    return map;
+                return { value: map.value, nextIdx: map.nextIdx };
+            }
+            // Indented quoted scalar or flow collection on next line?
+            if (look.info.content.startsWith('"') || look.info.content.startsWith("'") || look.info.content.startsWith("[") || look.info.content.startsWith("{")) {
+                return parseValueFromRest(look.info.content, look.idx, parentIndent, fieldLabel, depth);
+            }
+            // Indented multiline plain scalar under empty key line (e.g. `description: # comment\n  line 1\n  line 2`).
+            const firstPlain = stripYamlLineComment(look.info.content);
+            const firstErr = validatePlainScalar(firstPlain, fieldLabel);
+            if (firstErr)
+                return { error: firstErr };
+            const parts = [firstPlain];
+            let i = look.idx;
+            let sawBlank = false;
+            while (i + 1 < lineCount) {
+                const nextInfo = indentInfo(i + 1);
+                if (!nextInfo.content) {
+                    sawBlank = true;
+                    i += 1;
+                    continue;
+                }
+                if (nextInfo.content.startsWith("#")) {
+                    i += 1;
+                    continue;
+                }
+                if (nextInfo.hasTabIndent)
+                    return { error: `frontmatter 第 ${i + 2} 行使用了 Tab 缩进（字段 ${fieldLabel}）` };
+                if (nextInfo.spaces <= parentIndent)
+                    break;
+                const clean = stripYamlLineComment(nextInfo.content);
+                if (/^-(?:[ \t]|$)/.test(clean) || parseYamlKeyLine(clean))
+                    return { error: `frontmatter 第 ${i + 2} 行包含意外的列表或子字段（字段 ${fieldLabel}）` };
+                const lineErr = validatePlainScalar(clean, fieldLabel);
+                if (lineErr)
+                    return { error: lineErr };
+                if (clean) {
+                    parts.push(sawBlank ? "\n" + clean : " " + clean);
+                    sawBlank = false;
+                }
+                i += 1;
+            }
+            return { value: parts.join("").trim(), nextIdx: i };
+        }
+        // 5. Plain scalar on key line, optionally followed by indented continuation lines (with trailing `# comment` support).
+        const firstErr = validatePlainScalar(withoutComment, fieldLabel);
+        if (firstErr)
+            return { error: firstErr };
+        const parts = [withoutComment];
+        let i = startIdx;
+        let sawBlank = false;
+        while (i + 1 < lineCount) {
+            const nextInfo = indentInfo(i + 1);
+            if (!nextInfo.content) {
+                sawBlank = true;
+                i += 1;
+                continue;
+            }
+            if (nextInfo.content.startsWith("#")) {
+                i += 1;
+                continue;
+            }
+            if (nextInfo.hasTabIndent)
+                return { error: `frontmatter 第 ${i + 2} 行使用了 Tab 缩进（字段 ${fieldLabel}）` };
+            if (nextInfo.spaces <= parentIndent)
+                break;
+            const clean = stripYamlLineComment(nextInfo.content);
+            if (/^-(?:[ \t]|$)/.test(clean) || parseYamlKeyLine(clean))
+                return { error: `frontmatter 第 ${i + 2} 行包含意外的列表或子字段（字段 ${fieldLabel}）` };
+            const lineErr = validatePlainScalar(clean, fieldLabel);
+            if (lineErr)
+                return { error: lineErr };
+            if (clean) {
+                parts.push(sawBlank ? "\n" + clean : " " + clean);
+                sawBlank = false;
+            }
+            i += 1;
+        }
+        return { value: parts.join("").trim(), nextIdx: i };
+    };
+    const parseBlockSequence = (startIdx, seqIndent, fieldLabel, depth) => {
+        if (depth > 8)
+            return { error: `frontmatter 嵌套层级过深（字段 ${fieldLabel}）` };
+        const items = [];
+        let i = startIdx;
+        let lastIdx = startIdx;
+        while (i < lineCount) {
+            const info = indentInfo(i);
+            if (info.isBlankOrComment) {
+                i += 1;
+                continue;
+            }
+            if (info.hasTabIndent)
+                return { error: `frontmatter 第 ${i + 1} 行使用了 Tab 缩进（字段 ${fieldLabel}）` };
+            if (info.spaces < seqIndent)
+                break;
+            if (info.spaces > seqIndent)
+                return { error: `frontmatter 第 ${i + 1} 行列表缩进不一致（字段 ${fieldLabel}）` };
+            const itemMatch = info.content.match(/^-(?:[ \t]+(.*)|[ \t]*)$/);
+            if (!itemMatch)
+                break;
+            const itemRest = itemMatch[1] ?? "";
+            const itemClean = stripYamlLineComment(itemRest.trim());
+            if (itemClean && parseYamlKeyLine(itemClean)) {
+                // Sequence item is an inline-started block mapping (e.g. `- name: foo\n  val: bar`).
+                const inlineKv = parseYamlKeyLine(itemClean);
+                const itemIndent = seqIndent + 2;
+                const obj = {};
+                const firstVal = parseValueFromRest(inlineKv.rest, i, itemIndent, `${fieldLabel}[].${inlineKv.key}`, depth + 1);
+                if (firstVal.error)
+                    return firstVal;
+                obj[inlineKv.key] = firstVal.value;
+                lastIdx = firstVal.nextIdx;
+                const more = nextMeaningful(lastIdx + 1);
+                if (more && !more.info.hasTabIndent && more.info.spaces > seqIndent && parseYamlKeyLine(more.info.content)) {
+                    const tailMap = parseBlockMapping(more.idx, more.info.spaces, depth + 1);
+                    if (tailMap.error)
+                        return tailMap;
+                    Object.assign(obj, tailMap.value);
+                    lastIdx = tailMap.nextIdx;
+                }
+                items.push(obj);
+                i = lastIdx + 1;
+                continue;
+            }
+            const parsedItem = parseValueFromRest(itemRest, i, seqIndent, fieldLabel, depth + 1);
+            if (parsedItem.error)
+                return parsedItem;
+            items.push(parsedItem.value);
+            lastIdx = parsedItem.nextIdx;
+            i = lastIdx + 1;
+        }
+        return { value: items, nextIdx: lastIdx };
+    };
+    const parseBlockMapping = (startIdx, mapIndent, depth) => {
+        if (depth > 8)
+            return { error: "frontmatter 嵌套层级过深" };
+        const result = {};
+        let i = startIdx;
+        let lastIdx = startIdx;
+        while (i < lineCount) {
+            const info = indentInfo(i);
+            if (info.isBlankOrComment) {
+                i += 1;
+                continue;
+            }
+            if (info.hasTabIndent)
+                return { error: `frontmatter 格式无法解析：第 ${i + 1} 行使用了 Tab 缩进，请改用空格` };
+            if (info.spaces < mapIndent)
+                break;
+            if (info.spaces > mapIndent)
+                return { error: `frontmatter 格式无法解析：第 ${i + 1} 行存在意外缩进` };
+            const kv = parseYamlKeyLine(info.content);
+            if (!kv)
+                return { error: `frontmatter 格式无法解析：第 ${i + 1} 行不是有效的 key: value 字段` };
+            const key = depth === 0 ? kv.key.toLowerCase() : kv.key;
+            if (Object.prototype.hasOwnProperty.call(result, key))
+                return { error: `frontmatter 包含重复字段：${key}` };
+            const parsed = parseValueFromRest(kv.rest, i, mapIndent, key, depth);
+            if (parsed.error)
+                return parsed;
+            result[key] = parsed.value;
+            lastIdx = parsed.nextIdx;
+            i = lastIdx + 1;
+        }
+        return { value: result, nextIdx: lastIdx };
+    };
+    const first = nextMeaningful(0);
+    if (!first)
+        return { error: "frontmatter 不能为空" };
+    if (first.info.hasTabIndent || first.info.spaces > 0)
+        return { error: `frontmatter 格式无法解析：第 ${first.idx + 1} 行存在意外缩进` };
+    const root = parseBlockMapping(first.idx, 0, 0);
+    if (root.error)
+        return root;
+    const leftover = nextMeaningful(root.nextIdx + 1);
+    if (leftover)
+        return { error: `frontmatter 格式无法解析：第 ${leftover.idx + 1} 行存在无法识别的内容` };
+    return { value: root.value };
+}
+function validateListField(raw, fieldName) {
+    if (raw === undefined || raw === "")
+        return { value: undefined };
+    if (typeof raw === "string")
+        return { value: raw };
+    if (Array.isArray(raw)) {
+        if (raw.some(item => typeof item !== "string"))
+            return { error: `frontmatter 字段 ${fieldName} 的列表元素必须为字符串` };
+        return { value: raw };
+    }
+    return { error: `frontmatter 字段 ${fieldName} 必须为字符串或字符串列表` };
 }
 /**
  * Parses a standard YAML-frontmatter SKILL.md document into librarySave input.
- * Supports standard YAML multiline scalars (block `|`/`>` with chomping, indented
- * continuation lines, and multiline quoted scalars) and fails closed with a clear
- * error when encountering unparseable or unsupported YAML syntax.
+ * Supports standard YAML 1.2 frontmatter (nested metadata blocks, block scalars
+ * with chomping/indent in either order, trailing `# comments`, multiline quoted
+ * and plain scalars, flow collections) and fails closed on any YAML syntax error.
  */
 function parseSkillMarkdown(raw) {
     if (typeof raw !== "string" || !raw.trim())
@@ -1190,190 +1815,44 @@ function parseSkillMarkdown(raw) {
     const match = normalized.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n([\s\S]*))?$/);
     if (!match)
         return { error: "缺少标准 YAML frontmatter（需以 --- 包裹 name 与 description）" };
-    const headerLines = match[1].split("\n");
+    const parsedHeader = parseYamlFrontmatter(match[1]);
+    if (parsedHeader.error)
+        return { error: parsedHeader.error };
+    const fields = parsedHeader.value;
     const body = (match[2] ?? "").trim();
-    const fields = {};
-    const LIST_KEYS = new Set(["tags", "triggers", "platforms", "requires_tools", "requirestools"]);
-    for (let i = 0; i < headerLines.length; i++) {
-        const rawLine = headerLines[i].replace(/\s+$/, "");
-        if (!rawLine.trim() || rawLine.trim().startsWith("#"))
-            continue;
-        if (/^\s/.test(rawLine)) {
-            return { error: `frontmatter 格式无法解析：第 ${i + 1} 行存在意外缩进` };
-        }
-        const kv = rawLine.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);
-        if (!kv) {
-            return { error: `frontmatter 格式无法解析：第 ${i + 1} 行不是有效的 key: value 字段` };
-        }
-        const key = kv[1].trim().toLowerCase();
-        const valRaw = kv[2].trim();
-        // Reject unsupported YAML tags, anchors, aliases, or inline mappings.
-        if (/^(?:![A-Za-z0-9_!-]*|&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)(?:\s|$)/.test(valRaw)) {
-            return { error: `frontmatter 包含暂不支持的 YAML 语法（字段 ${key}）` };
-        }
-        if (valRaw.startsWith("{")) {
-            return { error: `frontmatter 包含暂不支持的 YAML 映射格式（字段 ${key}），请改用字符串或列表` };
-        }
-        // 1. Standard YAML block scalar (`|`, `|-`, `|+`, `>`, `>-`, `>+`, optional indent digit).
-        const blockHeader = valRaw.match(/^([|>])([1-9])?([+-])?(?:[ \t]+#.*)?$/);
-        if (blockHeader) {
-            const style = blockHeader[1];
-            const chomp = blockHeader[3] || "";
-            const explicitIndent = blockHeader[2] ? Number(blockHeader[2]) : 0;
-            const rawBlock = [];
-            let detectedIndent = explicitIndent;
-            while (i + 1 < headerLines.length) {
-                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
-                if (!nextRaw.trim()) {
-                    rawBlock.push("");
-                    i += 1;
-                    continue;
-                }
-                const indentMatch = nextRaw.match(/^([ \t]+)/);
-                if (!indentMatch)
-                    break;
-                if (indentMatch[1].includes("\t")) {
-                    return { error: `frontmatter 格式无法解析：第 ${i + 2} 行块文本使用了 Tab 缩进，请改用空格` };
-                }
-                const indentLen = indentMatch[1].length;
-                if (detectedIndent === 0)
-                    detectedIndent = indentLen;
-                if (indentLen < detectedIndent)
-                    break;
-                rawBlock.push(nextRaw.slice(detectedIndent));
-                i += 1;
-            }
-            while (rawBlock.length > 0 && rawBlock[rawBlock.length - 1] === "" && chomp !== "+")
-                rawBlock.pop();
-            const joined = style === ">" ? foldYamlLines(rawBlock) : rawBlock.join("\n").trim();
-            fields[key] = joined;
-            continue;
-        }
-        // Malformed block indicator (e.g. `|invalid` or `>>`).
-        if (/^[|>]/.test(valRaw)) {
-            return { error: `frontmatter 块标量格式无法解析（字段 ${key}：${valRaw}）` };
-        }
-        // 2. Inline list (`[a, b]`) — must be properly closed.
-        if (valRaw.startsWith("[")) {
-            let combined = valRaw;
-            while (!combined.endsWith("]") && i + 1 < headerLines.length) {
-                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
-                if (!nextRaw.trim()) {
-                    i += 1;
-                    continue;
-                }
-                if (!/^\s+/.test(nextRaw))
-                    break;
-                combined += " " + nextRaw.trim();
-                i += 1;
-            }
-            if (!combined.endsWith("]")) {
-                return { error: `frontmatter 列表未闭合（字段 ${key}）` };
-            }
-            fields[key] = parseYamlInlineList(combined);
-            continue;
-        }
-        // 3. Single- or multi-line quoted scalar (`"..."` or `'...'`).
-        if (valRaw.startsWith('"') || valRaw.startsWith("'")) {
-            let combined = valRaw;
-            while (!isClosedQuotedScalar(combined) && i + 1 < headerLines.length) {
-                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
-                if (!nextRaw.trim()) {
-                    combined += "\n";
-                    i += 1;
-                    continue;
-                }
-                if (!/^\s+/.test(nextRaw))
-                    break;
-                combined += " " + nextRaw.trim();
-                i += 1;
-            }
-            if (!isClosedQuotedScalar(combined)) {
-                return { error: `frontmatter 引号未闭合（字段 ${key}）` };
-            }
-            fields[key] = unquoteYaml(combined);
-            continue;
-        }
-        // 4. Empty value on key line -> indented YAML list (`- item`) OR indented multiline plain scalar.
-        if (!valRaw) {
-            const indentedLines = [];
-            let hasListItems = false;
-            let hasPlainLines = false;
-            while (i + 1 < headerLines.length) {
-                const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
-                if (!nextRaw.trim() || nextRaw.trim().startsWith("#")) {
-                    i += 1;
-                    continue;
-                }
-                if (!/^[ \t]+/.test(nextRaw))
-                    break;
-                const listItem = nextRaw.match(/^[ \t]+-[ \t]+(.*)$/);
-                if (listItem) {
-                    hasListItems = true;
-                    indentedLines.push(unquoteYaml(listItem[1]));
-                }
-                else {
-                    // Nested `subkey: val` mapping inside a scalar/list field is unsupported: fail closed!
-                    if (/^[ \t]+[A-Za-z0-9_-]+[ \t]*:/.test(nextRaw) && !LIST_KEYS.has(key)) {
-                        return { error: `frontmatter 不支持嵌套映射格式（字段 ${key} 第 ${i + 2} 行）` };
-                    }
-                    hasPlainLines = true;
-                    indentedLines.push(nextRaw.trim());
-                }
-                i += 1;
-            }
-            if (hasListItems && hasPlainLines) {
-                return { error: `frontmatter 列表与普通文本混排无法解析（字段 ${key}）` };
-            }
-            if (hasListItems) {
-                fields[key] = indentedLines.filter(Boolean);
-            }
-            else if (hasPlainLines) {
-                if (LIST_KEYS.has(key)) {
-                    return { error: `frontmatter 列表字段 ${key} 格式无法解析（请使用 - item 或 [a, b]）` };
-                }
-                fields[key] = indentedLines.join(" ").trim();
-            }
-            else {
-                fields[key] = LIST_KEYS.has(key) ? [] : "";
-            }
-            continue;
-        }
-        // 5. Plain scalar on key line, optionally followed by indented continuation lines.
-        const plainLines = [valRaw];
-        while (i + 1 < headerLines.length) {
-            const nextRaw = headerLines[i + 1].replace(/\s+$/, "");
-            if (!nextRaw.trim()) {
-                i += 1;
-                continue;
-            }
-            if (!/^[ \t]+/.test(nextRaw))
-                break;
-            if (/^[ \t]+-[ \t]+/.test(nextRaw) || /^[ \t]+[A-Za-z0-9_-]+[ \t]*:/.test(nextRaw)) {
-                return { error: `frontmatter 格式无法解析（字段 ${key} 第 ${i + 2} 行包含意外的列表或子字段）` };
-            }
-            plainLines.push(nextRaw.trim());
-            i += 1;
-        }
-        fields[key] = plainLines.join(" ").trim();
-    }
-    const name = typeof fields.name === "string" ? fields.name.trim() : "";
-    const description = typeof fields.description === "string" ? fields.description.trim() : "";
-    if (!name)
+    if (fields.name === undefined)
         return { error: "frontmatter 缺少 name" };
-    if (!description)
+    if (typeof fields.name !== "string" || !fields.name.trim())
+        return { error: "frontmatter 字段 name 必须为非空字符串" };
+    if (fields.description === undefined)
         return { error: "frontmatter 缺少 description" };
+    if (typeof fields.description !== "string" || !fields.description.trim())
+        return { error: "frontmatter 字段 description 必须为非空字符串" };
+    if (fields.category !== undefined && typeof fields.category !== "string")
+        return { error: "frontmatter 字段 category 必须为字符串" };
+    const tags = validateListField(fields.tags, "tags");
+    if (tags.error)
+        return { error: tags.error };
+    const triggers = validateListField(fields.triggers, "triggers");
+    if (triggers.error)
+        return { error: triggers.error };
+    const platforms = validateListField(fields.platforms, "platforms");
+    if (platforms.error)
+        return { error: platforms.error };
+    const requiresTools = validateListField(fields.requires_tools ?? fields.requirestools, "requires_tools");
+    if (requiresTools.error)
+        return { error: requiresTools.error };
     if (!body)
         return { error: "SKILL.md 正文不能为空" };
     return {
-        name,
-        description,
+        name: fields.name.trim(),
+        description: fields.description.trim(),
         content: body,
         category: typeof fields.category === "string" ? fields.category : undefined,
-        tags: fields.tags,
-        triggers: fields.triggers,
-        platforms: fields.platforms,
-        requiresTools: fields.requires_tools ?? fields.requirestools,
+        tags: tags.value,
+        triggers: triggers.value,
+        platforms: platforms.value,
+        requiresTools: requiresTools.value,
     };
 }
 /* ------------------------------------------------------------------------- */

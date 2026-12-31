@@ -11,6 +11,7 @@ exports.serial = serial;
 exports.readConfig = readConfig;
 exports.ensureDeviceContext = ensureDeviceContext;
 exports.getCurrentPlatform = getCurrentPlatform;
+exports.resolveHostChatId = resolveHostChatId;
 exports.resetRuntime = resetRuntime;
 const model_js_1 = require("./model.js");
 const config_js_1 = require("./config.js");
@@ -42,7 +43,7 @@ const ctx = {
     spaceUnsafeSkills: [],
     spaceUnsafeNotifiedKey: "",
     remoteCleanSkills: new Map(),
-    remoteUnsafeIds: new Set(),
+    remoteUnsafeSkills: new Map(),
     recentAutoSpacePushes: [],
     spaceAutoPushPausedUntil: 0,
     catalogLogged: false,
@@ -114,6 +115,41 @@ async function ensureDeviceContext() {
 function getCurrentPlatform() {
     return ctx.platformCache || "android";
 }
+/**
+ * Reads the host-verified caller chat identity from Operit2's execution context
+ * (`getToolExecutionContext().chatId` / `getChatId()`, or host-supplied IPC `meta`).
+ * Never reads untrusted payload fields.
+ */
+function resolveHostChatId(meta) {
+    try {
+        if (typeof getToolExecutionContext === "function") {
+            const execCtx = getToolExecutionContext();
+            if (execCtx && typeof execCtx.chatId === "string" && execCtx.chatId.trim())
+                return execCtx.chatId.trim();
+        }
+    }
+    catch {
+        /* ignore unavailable host API */
+    }
+    try {
+        if (typeof getChatId === "function") {
+            const cid = getChatId();
+            if (typeof cid === "string" && cid.trim())
+                return cid.trim();
+        }
+    }
+    catch {
+        /* ignore unavailable host API */
+    }
+    if (meta && typeof meta === "object") {
+        const metaChat = typeof meta.chatId === "string" && meta.chatId.trim()
+            ? meta.chatId.trim()
+            : (typeof meta.callerChatId === "string" && meta.callerChatId.trim() ? meta.callerChatId.trim() : "");
+        if (metaChat)
+            return metaChat;
+    }
+    return "";
+}
 function resetRuntime() {
     ctx.state = null;
     ctx.library = null;
@@ -142,7 +178,7 @@ function resetRuntime() {
     ctx.spaceUnsafeSkills = [];
     ctx.spaceUnsafeNotifiedKey = "";
     ctx.remoteCleanSkills = new Map();
-    ctx.remoteUnsafeIds = new Set();
+    ctx.remoteUnsafeSkills = new Map();
     ctx.recentAutoSpacePushes = [];
     ctx.spaceAutoPushPausedUntil = 0;
     ctx.catalogLogged = false;

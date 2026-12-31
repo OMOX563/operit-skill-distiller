@@ -11,6 +11,7 @@ exports.getSpaceSyncStatus = getSpaceSyncStatus;
 exports.pushSpaceIfChanged = pushSpaceIfChanged;
 exports.runSpaceSync = runSpaceSync;
 exports.refreshSpaceIfStale = refreshSpaceIfStale;
+exports.purgeRemoteUnsafeSkill = purgeRemoteUnsafeSkill;
 const model_js_1 = require("./model.js");
 const lint_js_1 = require("./lint.js");
 const logger_js_1 = require("./logger.js");
@@ -20,9 +21,27 @@ const SPACE_FILE_NAME = "skill-library.json";
 const AUTO_PUSH_WINDOW_MS = 10000;
 const AUTO_PUSH_BURST_LIMIT = 5;
 const AUTO_PUSH_COOLDOWN_MS = 60000;
+/** Converts any legacy plaintext tombstone whose skill ID is sensitive into a non-reversible SHA-256 hash. */
+function migrateSensitiveTombstones(tombstones) {
+    let migrated = false;
+    if (!tombstones)
+        return false;
+    for (const [key, at] of Array.from(tombstones.entries())) {
+        if ((0, model_js_1.isTombstoneHash)(key))
+            continue;
+        if ((0, lint_js_1.isSensitiveSkillId)(key)) {
+            const hashed = (0, model_js_1.tombstoneHashFor)(key);
+            tombstones.delete(key);
+            tombstones.set(hashed, Math.max(at, tombstones.get(hashed) ?? 0));
+            migrated = true;
+        }
+    }
+    return migrated;
+}
 function syncPendingTombstonesToState(now) {
     if (!runtime_js_1.ctx.state)
         return;
+    migrateSensitiveTombstones(runtime_js_1.ctx.spaceTombstones);
     const cutoff = now - model_js_1.SPACE_TOMBSTONE_TTL_MS;
     const list = Array.from(runtime_js_1.ctx.spaceTombstones.entries())
         .filter(([key, at]) => Number.isFinite(at) && at >= cutoff && ((0, model_js_1.isTombstoneHash)(key) || (0, model_js_1.isValidSkillId)(key)))
@@ -50,9 +69,22 @@ async function persistStateTombstones(now) {
 function getSpaceSyncStatus() {
     const unsafeSkills = Array.isArray(runtime_js_1.ctx.spaceUnsafeSkills) ? runtime_js_1.ctx.spaceUnsafeSkills : [];
     const paused = runtime_js_1.ctx.spaceOverflowPaused === true && Boolean(runtime_js_1.ctx.spaceOverflowInfo);
-    const unsafeMessage = unsafeSkills.length > 0
-        ? `以下 ${unsafeSkills.length} 个旧技能含敏感凭据，已隔离且不跨设备同步：${unsafeSkills.slice(0, 5).map(item => `${(0, lint_js_1.safeSkillLabel)(item.id)}（${item.areas.join("/")}）`).join("、")}${unsafeSkills.length > 5 ? " 等" : ""}。请在本地「经验沉淀技能库」清理凭据或删除后自动恢复同步。`
-        : "";
+    const localUnsafeCount = unsafeSkills.filter(item => !item.remoteBlocked).length;
+    const remoteUnsafeCount = unsafeSkills.filter(item => item.remoteBlocked === true).length;
+    let unsafeMessage = "";
+    if (unsafeSkills.length > 0) {
+        const preview = unsafeSkills.slice(0, 5).map(item => `${(0, lint_js_1.safeSkillLabel)(item.id)}（${item.areas.join("/")}${item.remoteBlocked ? "·共享副本" : ""}）`).join("、");
+        const suffix = unsafeSkills.length > 5 ? " 等" : "";
+        if (remoteUnsafeCount > 0 && localUnsafeCount === 0) {
+            unsafeMessage = `共享空间有 ${remoteUnsafeCount} 个旧技能含敏感凭据，已阻止拉取到本机：${preview}${suffix}。已保留共享副本待你确认，请在「经验沉淀技能库」确认移除或由原设备清理。`;
+        }
+        else if (remoteUnsafeCount > 0 && localUnsafeCount > 0) {
+            unsafeMessage = `发现 ${localUnsafeCount} 个本机含凭据技能（已隔离）及 ${remoteUnsafeCount} 个共享空间含凭据副本（已阻止拉取）：${preview}${suffix}。请在「经验沉淀技能库」清理或确认移除。`;
+        }
+        else {
+            unsafeMessage = `以下 ${unsafeSkills.length} 个旧技能含敏感凭据，已隔离且不跨设备同步：${preview}${suffix}。请在本地「经验沉淀技能库」清理凭据或删除后自动恢复同步。`;
+        }
+    }
     if (!paused && unsafeSkills.length === 0)
         return { paused: false };
     const status = { paused };
@@ -63,6 +95,7 @@ function getSpaceSyncStatus() {
     if (unsafeSkills.length > 0) {
         status.unsafeSkills = unsafeSkills.map(item => ({
             id: (0, lint_js_1.safeSkillLabel)(item.id),
+            idHash: (0, model_js_1.tombstoneHashFor)(item.id),
             areas: item.areas.slice(),
             blockers: item.blockers.slice(),
             ...(item.remoteBlocked ? { remoteBlocked: true } : {}),
@@ -192,31 +225,71 @@ async function pushSpaceIfChanged(options = {}) {
         }
     }
     const cutoff = now - model_js_1.SPACE_TOMBSTONE_TTL_MS;
+    // Always convert legacy plaintext sensitive tombstones to SHA-256 hashes before any Space writeback.
+    migrateSensitiveTombstones(runtime_js_1.ctx.spaceTombstones);
     // Pre-sync safety gate: inspect every skill's body, attachments, metadata, and history.
     // Unsafe legacy skills stay strictly on this device and are never uploaded to Space.
     const { safeSkills, unsafeEntries } = evaluateLibrarySyncSafety(runtime_js_1.ctx.library);
-    runtime_js_1.ctx.spaceUnsafeSkills = unsafeEntries;
     const heldUnsafeIds = new Set(unsafeEntries.map(item => item.id));
-    if (unsafeEntries.length > 0) {
-        (0, logger_js_1.logWarn)("sync", "unsafe-held-local", {
-            count: unsafeEntries.length,
-            ids: unsafeEntries.slice(0, 8).map(item => `${(0, lint_js_1.safeSkillLabel)(item.id)}(${item.areas.join("/")})`).join(","),
-        });
-        await notifySpaceUnsafe(unsafeEntries);
-    }
-    else {
-        runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
-    }
-    // If another device previously synced a clean copy of a skill whose local copy is unsafe,
-    // keep the clean remote copy in the Space doc rather than deleting or overwriting it.
+    // Build the skills written to Space:
+    // 1. All clean local skills (`safeSkills`);
+    // 2. If another device previously synced a clean copy of a skill whose local copy is unsafe, preserve it;
+    // 3. Preserve remote-only quarantined skills still awaiting explicit user confirmation so opening
+    //    the plugin or syncing unrelated skills never silently wipes them from Space.
     const spaceSkills = safeSkills.slice();
+    const spaceSkillIds = new Set(spaceSkills.map(skill => skill.id));
     const preservedRemoteCleanIds = new Set();
     for (const id of heldUnsafeIds) {
         const cleanRemote = runtime_js_1.ctx.remoteCleanSkills.get(id);
-        if (cleanRemote) {
+        if (cleanRemote && !spaceSkillIds.has(id)) {
             spaceSkills.push(cleanRemote);
+            spaceSkillIds.add(id);
             preservedRemoteCleanIds.add(id);
         }
+    }
+    const preservedRemoteUnsafeEntries = [];
+    for (const [id, entry] of Array.from(runtime_js_1.ctx.remoteUnsafeSkills.entries())) {
+        const tomb = (0, model_js_1.lookupTombstone)(runtime_js_1.ctx.spaceTombstones, id);
+        if (tomb !== undefined && tomb >= entry.skill.updatedAt) {
+            runtime_js_1.ctx.remoteUnsafeSkills.delete(id);
+            continue;
+        }
+        if (spaceSkillIds.has(id)) {
+            // Locally cleaned copy supersedes the old remote unsafe copy.
+            runtime_js_1.ctx.remoteUnsafeSkills.delete(id);
+            continue;
+        }
+        spaceSkills.push(entry.skill);
+        spaceSkillIds.add(id);
+        preservedRemoteUnsafeEntries.push({
+            id,
+            areas: entry.areas,
+            blockers: entry.blockers,
+            remoteBlocked: true,
+        });
+    }
+    const combinedUnsafe = [];
+    const seenUnsafe = new Set();
+    for (const item of unsafeEntries) {
+        seenUnsafe.add(item.id);
+        combinedUnsafe.push(item);
+    }
+    for (const item of preservedRemoteUnsafeEntries) {
+        if (!seenUnsafe.has(item.id)) {
+            seenUnsafe.add(item.id);
+            combinedUnsafe.push(item);
+        }
+    }
+    runtime_js_1.ctx.spaceUnsafeSkills = combinedUnsafe;
+    if (combinedUnsafe.length > 0) {
+        (0, logger_js_1.logWarn)("sync", "unsafe-held-local", {
+            count: combinedUnsafe.length,
+            ids: combinedUnsafe.slice(0, 8).map(item => `${(0, lint_js_1.safeSkillLabel)(item.id)}(${item.areas.join("/")})`).join(","),
+        });
+        await notifySpaceUnsafe(combinedUnsafe);
+    }
+    else {
+        runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
     }
     const doc = (0, model_js_1.buildSpaceDocument)({ version: runtime_js_1.ctx.library.version, skills: spaceSkills }, runtime_js_1.ctx.spaceTombstones, runtime_js_1.ctx.state.deviceId || "device", now);
     if (!runtime_js_1.ctx.lastKnownSpaceSkillIds && doc.skills.length === 0 && doc.deleted.length === 0)
@@ -227,7 +300,7 @@ async function pushSpaceIfChanged(options = {}) {
     const docIds = new Set(doc.skills.map(skill => skill.id));
     if (runtime_js_1.ctx.lastKnownSpaceSkillIds) {
         const unexpected = (0, model_js_1.findUnexpectedDeletes)(runtime_js_1.ctx.lastKnownSpaceSkillIds, docIds, runtime_js_1.ctx.spaceTombstones)
-            .filter(id => !heldUnsafeIds.has(id) && !runtime_js_1.ctx.remoteUnsafeIds.has(id));
+            .filter(id => !heldUnsafeIds.has(id));
         if (unexpected.length > 0) {
             (0, logger_js_1.logWarn)("sync", "push-blocked", {
                 reason: "unexpected delete without tombstone",
@@ -241,11 +314,12 @@ async function pushSpaceIfChanged(options = {}) {
         await Tools.Files.write(path, JSON.stringify(doc));
         runtime_js_1.ctx.lastSpacePushedSig = signature;
         runtime_js_1.ctx.lastKnownSpaceSkillIds = docIds;
-        runtime_js_1.ctx.remoteUnsafeIds = new Set();
         runtime_js_1.ctx.spaceOverflowDropped = [];
         const nextRemoteClean = new Map();
-        for (const skill of doc.skills)
-            nextRemoteClean.set(skill.id, skill);
+        for (const skill of doc.skills) {
+            if (!runtime_js_1.ctx.remoteUnsafeSkills.has(skill.id))
+                nextRemoteClean.set(skill.id, skill);
+        }
         runtime_js_1.ctx.remoteCleanSkills = nextRemoteClean;
         if (options.auto === true)
             runtime_js_1.ctx.recentAutoSpacePushes.push(now);
@@ -255,6 +329,7 @@ async function pushSpaceIfChanged(options = {}) {
             deleted: doc.deleted.length,
             heldUnsafe: heldUnsafeIds.size > 0 ? heldUnsafeIds.size : undefined,
             preservedRemoteClean: preservedRemoteCleanIds.size > 0 ? preservedRemoteCleanIds.size : undefined,
+            preservedRemoteUnsafe: preservedRemoteUnsafeEntries.length > 0 ? preservedRemoteUnsafeEntries.length : undefined,
             bytes: signature.length,
         });
     }
@@ -349,17 +424,48 @@ async function runSpaceSync() {
         return;
     }
     runtime_js_1.ctx.spaceReadFailed = false;
+    // Detect legacy plaintext sensitive tombstones in the remote document so they are migrated to SHA-256 hashes before writeback.
+    let remoteHadSensitiveTombstone = false;
+    const prelimTombstones = new Map(runtime_js_1.ctx.spaceTombstones);
+    if (remote) {
+        for (const item of remote.deleted) {
+            if (typeof item.id === "string" && (0, lint_js_1.isSensitiveSkillId)(item.id)) {
+                remoteHadSensitiveTombstone = true;
+                const hashed = (0, model_js_1.tombstoneHashFor)(item.id);
+                prelimTombstones.set(hashed, Math.max(item.at, prelimTombstones.get(hashed) ?? 0));
+            }
+            else if ((0, model_js_1.isTombstoneHash)(item.idHash)) {
+                prelimTombstones.set(item.idHash, Math.max(item.at, prelimTombstones.get(item.idHash) ?? 0));
+            }
+            else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id)) {
+                prelimTombstones.set(item.id, Math.max(item.at, prelimTombstones.get(item.id) ?? 0));
+            }
+        }
+    }
     // Quarantine unsafe remote skills BEFORE merge so a new or clean device NEVER pulls
-    // credential-bearing skills from Space into its local library.
+    // credential-bearing skills from Space into its local library, while preserving the
+    // remote shared copy until the user explicitly confirms removal.
     const nextRemoteClean = new Map();
+    const nextRemoteUnsafe = new Map();
     const safeRemoteSkills = [];
     const remoteUnsafeEntries = [];
-    const remoteUnsafeIds = new Set();
+    let remoteUnsafeTombstoned = false;
     if (remote) {
         for (const skill of remote.skills) {
             const check = (0, lint_js_1.inspectSkillSafety)(skill);
             if (check.unsafe) {
-                remoteUnsafeIds.add(skill.id);
+                const tomb = (0, model_js_1.lookupTombstone)(prelimTombstones, skill.id);
+                if (tomb !== undefined && tomb >= skill.updatedAt) {
+                    // User already confirmed deleting this skill on a device; let the tombstone remove it.
+                    remoteUnsafeTombstoned = true;
+                    continue;
+                }
+                nextRemoteUnsafe.set(skill.id, {
+                    skill,
+                    idHash: (0, model_js_1.tombstoneHashFor)(skill.id),
+                    areas: check.areas,
+                    blockers: check.blockers,
+                });
                 remoteUnsafeEntries.push({
                     id: skill.id,
                     areas: check.areas,
@@ -375,7 +481,7 @@ async function runSpaceSync() {
     }
     const remoteHasUnsafe = remoteUnsafeEntries.length > 0;
     runtime_js_1.ctx.remoteCleanSkills = nextRemoteClean;
-    runtime_js_1.ctx.remoteUnsafeIds = remoteUnsafeIds;
+    runtime_js_1.ctx.remoteUnsafeSkills = nextRemoteUnsafe;
     if (remoteHasUnsafe) {
         (0, logger_js_1.logWarn)("sync", "remote-unsafe-quarantined", {
             count: remoteUnsafeEntries.length,
@@ -384,6 +490,7 @@ async function runSpaceSync() {
     }
     const safeRemote = remote ? { ...remote, skills: safeRemoteSkills } : null;
     const merged = (0, model_js_1.mergeSpaceLibrary)(runtime_js_1.ctx.library, safeRemote, runtime_js_1.ctx.state.deviceId || "device", now, runtime_js_1.ctx.spaceTombstones);
+    const tombstonesMigrated = migrateSensitiveTombstones(merged.tombstones);
     runtime_js_1.ctx.spaceTombstones = merged.tombstones;
     runtime_js_1.ctx.lastKnownSpaceSkillIds = remote ? new Set(rawRemoteIds ?? remote.skills.map(skill => skill.id)) : null;
     runtime_js_1.ctx.spaceOverflowDropped = [];
@@ -441,7 +548,8 @@ async function runSpaceSync() {
     runtime_js_1.ctx.spaceOverflowPaused = false;
     runtime_js_1.ctx.spaceOverflowInfo = null;
     runtime_js_1.ctx.spaceOverflowNotified = false;
-    runtime_js_1.ctx.lastSpacePushedSig = remote && !remoteScrubbed && !remoteHasUnsafe ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
+    const needRewriteRemote = remoteScrubbed || remoteHadSensitiveTombstone || tombstonesMigrated || remoteUnsafeTombstoned;
+    runtime_js_1.ctx.lastSpacePushedSig = remote && !needRewriteRemote ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
     if (merged.localChanged) {
         runtime_js_1.ctx.library = merged.library;
         const json = JSON.stringify(runtime_js_1.ctx.library);
@@ -460,9 +568,40 @@ async function runSpaceSync() {
     else
         runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
     await persistStateTombstones(now);
-    if (merged.spaceOutdated || remoteScrubbed || remoteHasUnsafe)
+    if (merged.spaceOutdated || needRewriteRemote)
         await pushSpaceIfChanged({ auto: true });
     runtime_js_1.ctx.lastSpaceSyncAt = now;
+}
+/**
+ * Removes a remote-only quarantined skill from the shared Space document after
+ * explicit user confirmation in the verified library UI, writing a non-reversible
+ * SHA-256 tombstone so it does not reappear.
+ */
+async function purgeRemoteUnsafeSkill(idHashInput) {
+    const idHash = typeof idHashInput === "string" ? idHashInput.trim() : "";
+    if (!(0, model_js_1.isTombstoneHash)(idHash))
+        return { ok: false, error: "缺少有效的隔离项标识" };
+    if (runtime_js_1.ctx.spaceOverflowPaused)
+        return { ok: false, error: "当前多设备同步因超出 40 条已暂停，请先整理本机技能恢复同步后再移除共享副本" };
+    let targetEntry = null;
+    for (const entry of runtime_js_1.ctx.remoteUnsafeSkills.values()) {
+        if (entry.idHash === idHash) {
+            targetEntry = entry;
+            break;
+        }
+    }
+    if (!targetEntry)
+        return { ok: false, error: "未找到待清理的共享空间隔离项（可能已被清理）" };
+    const now = Date.now();
+    const tombAt = Math.max(now, (typeof targetEntry.skill.updatedAt === "number" ? targetEntry.skill.updatedAt : 0) + 1);
+    runtime_js_1.ctx.spaceTombstones.delete(targetEntry.skill.id);
+    runtime_js_1.ctx.spaceTombstones.set(targetEntry.idHash, tombAt);
+    runtime_js_1.ctx.remoteUnsafeSkills.delete(targetEntry.skill.id);
+    runtime_js_1.ctx.lastSpacePushedSig = null;
+    await pushSpaceIfChanged();
+    const displayId = (0, lint_js_1.safeSkillLabel)(targetEntry.skill.id);
+    (0, logger_js_1.logInfo)("sync", "remote-unsafe-purged", { id: displayId, idHash: targetEntry.idHash });
+    return { ok: true, idHash: targetEntry.idHash, displayId };
 }
 /** Throttled refresh so changes made on other devices show up during a long-lived session. */
 async function refreshSpaceIfStale() {

@@ -18,55 +18,109 @@ const lint_js_1 = require("./lint.js");
 const logger_js_1 = require("./logger.js");
 const runtime_js_1 = require("./service-runtime.js");
 const sync_js_1 = require("./service-sync.js");
+const REDACTED_SKILL_ID = "redacted_skill";
 function scrubRawSavedState(saved) {
     if (saved === null || typeof saved !== "object" || Array.isArray(saved))
         return { value: saved, dirty: false };
-    const rawJobs = Array.isArray(saved.jobs) ? saved.jobs : null;
-    if (!rawJobs)
-        return { value: saved, dirty: false };
     let dirty = false;
-    const jobs = rawJobs.map(item => {
-        if (item === null || typeof item !== "object" || Array.isArray(item))
-            return item;
-        const next = { ...item };
-        for (const field of ["title", "error", "result", "evidence"]) {
-            if (typeof next[field] === "string") {
-                const clean = (0, lint_js_1.redactSecrets)(next[field]);
-                if (clean !== next[field]) {
-                    next[field] = clean;
-                    dirty = true;
-                }
-            }
-        }
-        if (next.skill !== null && typeof next.skill === "object" && !Array.isArray(next.skill)) {
-            if (typeof next.skill.description === "string") {
-                const cleanDesc = (0, lint_js_1.redactSecrets)(next.skill.description);
-                if (cleanDesc !== next.skill.description) {
-                    next.skill = { ...next.skill, description: cleanDesc };
-                    dirty = true;
-                }
-            }
-        }
-        if (Array.isArray(next.skills)) {
-            let skillsDirty = false;
-            const scrubbedSkills = next.skills.map(entry => {
-                if (entry !== null && typeof entry === "object" && !Array.isArray(entry) && typeof entry.description === "string") {
-                    const cleanDesc = (0, lint_js_1.redactSecrets)(entry.description);
-                    if (cleanDesc !== entry.description) {
-                        skillsDirty = true;
-                        return { ...entry, description: cleanDesc };
+    let nextSaved = saved;
+    const rawJobs = Array.isArray(saved.jobs) ? saved.jobs : null;
+    if (rawJobs) {
+        const jobs = rawJobs.map(item => {
+            if (item === null || typeof item !== "object" || Array.isArray(item))
+                return item;
+            const next = { ...item };
+            for (const field of ["title", "error", "result", "evidence"]) {
+                if (typeof next[field] === "string") {
+                    const clean = (0, lint_js_1.redactSecrets)(next[field]);
+                    if (clean !== next[field]) {
+                        next[field] = clean;
+                        dirty = true;
                     }
                 }
-                return entry;
-            });
-            if (skillsDirty) {
-                next.skills = scrubbedSkills;
-                dirty = true;
             }
+            if (Array.isArray(next.usedSkills)) {
+                let usedDirty = false;
+                const scrubbedUsed = next.usedSkills.map(id => {
+                    if (typeof id === "string" && (0, lint_js_1.isSensitiveSkillId)(id)) {
+                        usedDirty = true;
+                        return REDACTED_SKILL_ID;
+                    }
+                    return id;
+                });
+                if (usedDirty) {
+                    next.usedSkills = scrubbedUsed;
+                    dirty = true;
+                }
+            }
+            if (next.skill !== null && typeof next.skill === "object" && !Array.isArray(next.skill)) {
+                let skillObj = next.skill;
+                let skillDirty = false;
+                if (typeof skillObj.id === "string" && (0, lint_js_1.isSensitiveSkillId)(skillObj.id)) {
+                    skillObj = { ...skillObj, id: REDACTED_SKILL_ID };
+                    skillDirty = true;
+                }
+                if (typeof skillObj.description === "string") {
+                    const cleanDesc = (0, lint_js_1.redactSecrets)(skillObj.description);
+                    if (cleanDesc !== skillObj.description) {
+                        skillObj = { ...skillObj, description: cleanDesc };
+                        skillDirty = true;
+                    }
+                }
+                if (skillDirty) {
+                    next.skill = skillObj;
+                    dirty = true;
+                }
+            }
+            if (Array.isArray(next.skills)) {
+                let skillsDirty = false;
+                const scrubbedSkills = next.skills.map(entry => {
+                    if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+                        let outEntry = entry;
+                        let entryDirty = false;
+                        if (typeof outEntry.id === "string" && (0, lint_js_1.isSensitiveSkillId)(outEntry.id)) {
+                            outEntry = { ...outEntry, id: REDACTED_SKILL_ID };
+                            entryDirty = true;
+                        }
+                        if (typeof outEntry.description === "string") {
+                            const cleanDesc = (0, lint_js_1.redactSecrets)(outEntry.description);
+                            if (cleanDesc !== outEntry.description) {
+                                outEntry = { ...outEntry, description: cleanDesc };
+                                entryDirty = true;
+                            }
+                        }
+                        if (entryDirty) {
+                            skillsDirty = true;
+                            return outEntry;
+                        }
+                    }
+                    return entry;
+                });
+                if (skillsDirty) {
+                    next.skills = scrubbedSkills;
+                    dirty = true;
+                }
+            }
+            return next;
+        });
+        if (dirty)
+            nextSaved = { ...nextSaved, jobs };
+    }
+    if (Array.isArray(nextSaved.pendingTombstones)) {
+        let tombDirty = false;
+        const migrated = nextSaved.pendingTombstones.map(entry => {
+            if (entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.id === "string" && (0, lint_js_1.isSensitiveSkillId)(entry.id)) {
+                tombDirty = true;
+                return { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at };
+            }
+            return entry;
+        });
+        if (tombDirty) {
+            nextSaved = { ...nextSaved, pendingTombstones: migrated };
+            dirty = true;
         }
-        return next;
-    });
-    return { value: dirty ? { ...saved, jobs } : saved, dirty };
+    }
+    return { value: nextSaved, dirty };
 }
 function scrubRawSavedLibrary(saved) {
     if (saved === null || typeof saved !== "object" || Array.isArray(saved))
@@ -115,20 +169,29 @@ async function open() {
     runtime_js_1.ctx.lastKnownSpaceSkillIds = null;
     runtime_js_1.ctx.spaceOverflowDropped = [];
     runtime_js_1.ctx.spaceTombstones = new Map();
+    let postScrubDirty = false;
     if (Array.isArray(loadedState.pendingTombstones)) {
         const cutoff = Date.now() - model_js_1.SPACE_TOMBSTONE_TTL_MS;
         for (const item of loadedState.pendingTombstones) {
             if (!item || typeof item.at !== "number" || item.at < cutoff)
                 continue;
-            if ((0, model_js_1.isTombstoneHash)(item.idHash))
-                runtime_js_1.ctx.spaceTombstones.set(item.idHash, item.at);
-            else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id))
-                runtime_js_1.ctx.spaceTombstones.set(item.id, item.at);
+            if ((0, model_js_1.isTombstoneHash)(item.idHash)) {
+                runtime_js_1.ctx.spaceTombstones.set(item.idHash, Math.max(item.at, runtime_js_1.ctx.spaceTombstones.get(item.idHash) ?? 0));
+            }
+            else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id)) {
+                if ((0, lint_js_1.isSensitiveSkillId)(item.id)) {
+                    const hashed = (0, model_js_1.tombstoneHashFor)(item.id);
+                    runtime_js_1.ctx.spaceTombstones.set(hashed, Math.max(item.at, runtime_js_1.ctx.spaceTombstones.get(hashed) ?? 0));
+                    postScrubDirty = true;
+                }
+                else {
+                    runtime_js_1.ctx.spaceTombstones.set(item.id, Math.max(item.at, runtime_js_1.ctx.spaceTombstones.get(item.id) ?? 0));
+                }
+            }
         }
     }
     runtime_js_1.ctx.catalogLogged = false;
     await (0, runtime_js_1.ensureDeviceContext)();
-    let postScrubDirty = false;
     for (const job of loadedState.jobs) {
         if (typeof job.title === "string") {
             const cleanTitle = (0, model_js_1.sanitizeTitle)((0, lint_js_1.redactSecrets)(job.title));
@@ -152,22 +215,48 @@ async function open() {
                 }
             }
         }
-        if (job.skill && typeof job.skill.description === "string") {
-            const cleanDesc = (0, lint_js_1.redactSecrets)(job.skill.description);
-            if (cleanDesc !== job.skill.description) {
-                job.skill = { ...job.skill, description: cleanDesc };
+        if (Array.isArray(job.usedSkills)) {
+            for (let index = 0; index < job.usedSkills.length; index++) {
+                if ((0, lint_js_1.isSensitiveSkillId)(job.usedSkills[index])) {
+                    job.usedSkills[index] = REDACTED_SKILL_ID;
+                    postScrubDirty = true;
+                }
+            }
+        }
+        if (job.skill) {
+            if (typeof job.skill.id === "string" && (0, lint_js_1.isSensitiveSkillId)(job.skill.id)) {
+                job.skill = { ...job.skill, id: REDACTED_SKILL_ID };
                 postScrubDirty = true;
+            }
+            if (typeof job.skill.description === "string") {
+                const cleanDesc = (0, lint_js_1.redactSecrets)(job.skill.description);
+                if (cleanDesc !== job.skill.description) {
+                    job.skill = { ...job.skill, description: cleanDesc };
+                    postScrubDirty = true;
+                }
             }
         }
         if (Array.isArray(job.skills)) {
             for (let index = 0; index < job.skills.length; index++) {
                 const entry = job.skills[index];
-                if (entry && typeof entry.description === "string") {
-                    const cleanDesc = (0, lint_js_1.redactSecrets)(entry.description);
-                    if (cleanDesc !== entry.description) {
-                        job.skills[index] = { ...entry, description: cleanDesc };
-                        postScrubDirty = true;
+                if (!entry)
+                    continue;
+                let nextEntry = entry;
+                let entryDirty = false;
+                if (typeof nextEntry.id === "string" && (0, lint_js_1.isSensitiveSkillId)(nextEntry.id)) {
+                    nextEntry = { ...nextEntry, id: REDACTED_SKILL_ID };
+                    entryDirty = true;
+                }
+                if (typeof nextEntry.description === "string") {
+                    const cleanDesc = (0, lint_js_1.redactSecrets)(nextEntry.description);
+                    if (cleanDesc !== nextEntry.description) {
+                        nextEntry = { ...nextEntry, description: cleanDesc };
+                        entryDirty = true;
                     }
+                }
+                if (entryDirty) {
+                    job.skills[index] = nextEntry;
+                    postScrubDirty = true;
                 }
             }
         }

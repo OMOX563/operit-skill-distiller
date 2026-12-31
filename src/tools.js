@@ -210,11 +210,22 @@ exports.distilled_skill_archive = distilled_skill_archive;
 exports.distilled_skill_export = distilled_skill_export;
 exports.distilled_skill_import = distilled_skill_import;
 exports.distilled_chat_page = distilled_chat_page;
+const service_js_1 = require("./service.js");
 /** Sends a request to the main runtime owner that holds the queue and library state. */
 function mainCall(payload) {
     return ToolPkg.ipc.call("skill_distiller.request", payload, { targetRuntime: "main" });
 }
 function currentChatId() {
+    try {
+        if (typeof getToolExecutionContext === "function") {
+            const execCtx = getToolExecutionContext();
+            if (execCtx && typeof execCtx.chatId === "string" && execCtx.chatId.trim())
+                return execCtx.chatId.trim();
+        }
+    }
+    catch {
+        /* fallback to getChatId */
+    }
     try {
         const chatId = getChatId();
         return typeof chatId === "string" ? chatId : "";
@@ -456,12 +467,12 @@ async function distilled_skill_import(params) {
         chatId: currentChatId(),
     });
 }
-/** Reads an older page of the parent conversation (review subagent only). */
+/**
+ * Reads an older page of the parent conversation (review subagent only).
+ * Invokes `service.chatPageForHost` directly inside the tool call's host-verified
+ * execution context (`toolpkg_main`) so the host-provided chat identity is checked
+ * directly rather than accepting an unverified chatId over IPC.
+ */
 async function distilled_chat_page(params) {
-    return mainCall({
-        action: "chat_page",
-        chatId: currentChatId(),
-        page: toInt(params?.page, 0),
-        limit: toInt(params?.limit, undefined),
-    });
+    return (0, service_js_1.chatPageForHost)(toInt(params?.page, 0), toInt(params?.limit, undefined));
 }

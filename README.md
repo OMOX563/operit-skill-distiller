@@ -1,13 +1,13 @@
-# Operit2 Skill Distiller（经验沉淀器）· v1.1.2
+# Operit2 Skill Distiller（经验沉淀器）· v1.1.3
 
 > 仿 Hermes Agent 记忆沉淀与用中进化机制：在 Operit2 中自动观察任务轨迹、识别高价值信号、派子代理复盘并维护插件内置 Skill 库，让 AI 越用越顺手。
 
 | 项目 | 说明 |
 | --- | --- |
-| 最新版本 | **v1.1.2**（`com.operit2.skill_distiller`，`installation_scope: space`，API `2.0.1`） |
+| 最新版本 | **v1.1.3**（`com.operit2.skill_distiller`，`installation_scope: space`，API `2.0.1`） |
 | 项目仓库 | https://github.com/OMOX563/operit-skill-distiller |
-| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.1.2 |
-| 插件成品 | `dist/skill_distiller-v1.1.2.toolpkg`（插件商店搜索「经验沉淀器」/「Skill Distiller」） |
+| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.1.3 |
+| 插件成品 | `dist/skill_distiller-v1.1.3.toolpkg`（插件商店搜索「经验沉淀器」/「Skill Distiller」） |
 | 配套文档 | [安装说明（中文 / AI 可执行）](INSTALL.md) ・ [Install Guide (EN)](INSTALL.en.md) ・ [English README](README.en.md) |
 | 配套文件 | 元技能 [`SKILL.md`](SKILL.md)（`skill_creator`） ・ 整理工作流 [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
 
@@ -41,7 +41,7 @@ Reuse（智能复用）
 
 | 组件 | 来源 | 必需 | 缺失影响 |
 | --- | --- | --- | --- |
-| 插件 `skill_distiller-v1.1.2.toolpkg` | Release / 插件商店 | **必需** | 无任何功能 |
+| 插件 `skill_distiller-v1.1.3.toolpkg` | Release / 插件商店 | **必需** | 无任何功能 |
 | 配套元技能 `SKILL.md`（`skill_creator`） | [`SKILL.md`](SKILL.md) | **必需** | 子代理退回内嵌精简规则，质量明显下降 |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** | 无法派发复盘子代理，任务最终 `failed` |
 | 每周整理工作流（Curator） | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | 推荐 | 仅少每周日 04:00 自动整理，仍可手动整理 |
@@ -50,7 +50,7 @@ Reuse（智能复用）
 
 1. 确认已安装并启用 `com.operit.subagents ≥ 0.1.7`。
 2. 安装元技能：将 `SKILL.md` 放到 `<skills_dir>/skill_creator/SKILL.md` 并设为 `visible true`。
-3. 导入并启用 `skill_distiller-v1.1.2.toolpkg`。
+3. 导入并启用 `skill_distiller-v1.1.3.toolpkg`。
 4. 验收：调用 `skill_distill_status` 返回 `config`；工具箱出现 **「经验沉淀技能库」**。
 
 > **交给 AI 自动安装**：把 [`INSTALL.md`](INSTALL.md) 直接发给 Operit2 的 AI，说「按这份安装说明帮我安装」。
@@ -112,14 +112,15 @@ Reuse（智能复用）
 ```bash
 node tests/run.mjs       # 运行 30 组安全对抗、Hermes 学习闭环与空间同步安全测试
 node scripts/check.mjs   # 校验 manifest、METADATA（14 工具 / 9 环境变量）与钩子/UI 注册
-python scripts/pack.py   # 自动执行上述全部门禁检查，全部通过后生成 dist/skill_distiller-v1.1.2.toolpkg
+python scripts/pack.py   # 自动执行上述全部门禁检查，全部通过后生成 dist/skill_distiller-v1.1.3.toolpkg
 ```
 
 ---
 
 ## 版本记录
 
-- **v1.1.2**：全面对齐 Hermes 学习闭环并完成工程模块化重构——新增用中进化（`usedSkills` 回流 + `skill-refine` 快速通道）、错误恢复与跨会话重复模式触发、只读查询噪音抑制、跨轮近期工具与 `triggers` 路由、新技能冷启动保护与可疑降权、静态事实软警告、标准 `SKILL.md` 导入导出、单次多技能沉淀；平铺拆分 `src/service-*.js`（零 `../` 引用确保 Operit2 兼容）并固化 23 组发版前安全/功能/同步门禁测试；状态机重写认证头/外层与参数引号/HTML 实体/会话参数脱敏、消除反斜杠 ReDoS、加固旧记录清理；强化 Operit2 空间同步（零临时文件、本地统计与空间写入隔离、中途空文件保护、离线墓碑持久化、防时钟偏差/历史裁剪乒乓及自动推送熔断）；升级每周整理工作流（Curator）。
+- **v1.1.3**：针对安全审核 8 项加固——校验宿主提供的 `callerContextKey` 仅允许技能库 UI 页面读取隔离内容与二次确认删除；复盘翻页改用宿主验证会话身份（`getToolExecutionContext().chatId` / `getChatId()`），禁止跨会话伪造；同步时保留远端隔离项和待清理提示，经 UI 二次确认后再移除共享副本；补齐冒号后换行多行数组认证头扫描（覆盖保存/历史/同步）；整块遮盖多行 PEM/PGP 私钥（含未闭合区块）；删除提示遮盖敏感技能名并在写回前将旧明文删除记录转为 SHA-256 哈希；查重候选排除隔离技能并遮盖历史任务敏感名称；升级标准 YAML 1.2 frontmatter 解析器（支持标准嵌套元数据与行尾注释，非法描述严格阻断保存），固化 34 组自动化门禁测试。
+- **v1.1.2**：全面对齐 Hermes 学习闭环并完成工程模块化重构——新增用中进化（`usedSkills` 回流 + `skill-refine` 快速通道）、错误恢复与跨会话重复模式触发、只读查询噪音抑制、跨轮近期工具与 `triggers` 路由、新技能冷启动保护与可疑降权、静态事实软警告、标准 `SKILL.md` 导入导出、单次多技能沉淀；平铺拆分 `src/service-*.js`（零 `../` 引用确保 Operit2 兼容）并固化发版前安全/功能/同步门禁测试；状态机重写认证头/外层与参数引号/HTML 实体/会话参数脱敏、消除反斜杠 ReDoS、加固旧记录清理；强化 Operit2 空间同步（零临时文件、本地统计与空间写入隔离、中途空文件保护、离线墓碑持久化、防时钟偏差/历史裁剪乒乓及自动推送熔断）；升级每周整理工作流（Curator）。
 - **v1.0.11 ~ v1.0.2**：多技能沉淀初版、历次安全审核与空间同步加固迭代。
 
 > **vibecoding 声明**：本项目由作者与 AI 结对开发完成，无商业 SLA；使用前请按需检查工作流与配置。

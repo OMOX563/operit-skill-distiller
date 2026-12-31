@@ -24,9 +24,10 @@ const service_js_1 = require("./service.js");
 const logger_js_1 = require("./logger.js");
 const LIBRARY_ROUTE = "toolpkg:com.operit2.skill_distiller:ui:skill_library";
 // Sandbox tools and the UI screen call this channel with an explicit main-runtime target.
-ToolPkg.ipc.on("skill_distiller.request", async (payload) => {
+// Host-injected `meta` (e.g. `callerContextKey`) is forwarded for strict UI/caller verification.
+ToolPkg.ipc.on("skill_distiller.request", async (payload, meta) => {
     try {
-        return await (0, service_js_1.handleToolRequest)(payload);
+        return await (0, service_js_1.handleToolRequest)(payload, meta);
     }
     catch (error) {
         (0, logger_js_1.logError)("ipc", "handler-failed", { error: error instanceof Error ? error.message : String(error) });

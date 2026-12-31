@@ -455,7 +455,6 @@ export const hermesTests = [
         };
         await tools.skill_distill_now({ delay_minutes: "2" });
         await tools.skill_distill_status({ include_logs: "true", log_limit: "15" });
-        await tools.distilled_chat_page({ page: "2", limit: "30" });
         await tools.distilled_skill_restore({ name: "demo", version: "1" });
         await tools.distilled_skill_save({
             name: "arr_skill",
@@ -470,14 +469,26 @@ export const hermesTests = [
         assert.equal(calls[0].delayMinutes, 2);
         assert.equal(calls[1].includeLogs, true);
         assert.equal(calls[1].logLimit, 15);
-        assert.equal(calls[2].page, 2);
-        assert.equal(calls[2].limit, 30);
-        assert.equal(calls[3].version, 1);
-        assert.equal(calls[3].chatId, "chat-tools");
-        assert.deepEqual(calls[4].tags, ["alpha", "beta"]);
-        assert.deepEqual(calls[4].triggers, ["触发一", "触发二"]);
-        assert.deepEqual(calls[4].platforms, ["android"]);
-        assert.deepEqual(calls[4].requiresTools, ["shell_exec"]);
+        assert.equal(calls[2].version, 1);
+        assert.equal(calls[2].chatId, "chat-tools");
+        assert.deepEqual(calls[3].tags, ["alpha", "beta"]);
+        assert.deepEqual(calls[3].triggers, ["触发一", "触发二"]);
+        assert.deepEqual(calls[3].platforms, ["android"]);
+        assert.deepEqual(calls[3].requiresTools, ["shell_exec"]);
+
+        // distilled_chat_page verifies host chat identity directly (does not pass untrusted chatId via IPC)
+        createMockHost({
+            version: 1,
+            deviceId: "dev-h8",
+            ignoreChatIds: ["chat-tools"],
+            jobs: [{ id: "parent:1:h8", chatId: "parent", title: "测试", toolCount: 5, createdAt: 1, dueAt: 1, status: "spawned", agentId: "chat-tools", agentChatId: "chat-tools", attempts: 0, updatedAt: Date.now() }],
+        }, null);
+        globalThis.getChatId = () => "chat-tools";
+        const pageRes = await tools.distilled_chat_page({ page: "0", limit: "15" });
+        assert.equal(pageRes.ok, true);
+        assert.equal(pageRes.page, 0);
+        assert.equal(pageRes.limit, 15);
+        delete globalThis.getChatId;
     }],
 
     ["HERMES-09: Category length guard, queueManual evidence, restore outcome & Space sync safety on legacy scrub", async () => {
@@ -1092,6 +1103,102 @@ export const hermesTests = [
         for (const md of badCases) {
             const res = await service.libraryImportSkillMd({ markdown: md });
             assert.equal(res.saved, false, `Unparseable YAML must NOT save:\n${md}`);
+            assert.ok(typeof res.error === "string" && res.error.length > 0);
+        }
+    }],
+
+    ["HERMES-11: Standard YAML metadata blocks, trailing comments on multiline descriptions & strict rejection of malformed descriptions", async () => {
+        createMockHost(null, null);
+
+        // 1. Standard agentskills.io metadata (nested block mapping, license, compatibility, allowed-tools, flow mapping)
+        //    + chomp-then-indent `|-2 # comment` + inline list trailing comment
+        const mdStandardMeta = [
+            "---",
+            "name: std_meta_skill",
+            "description: |-2 # block scalar with chomp-then-indent and trailing comment",
+            "  支持标准元数据的技能。",
+            "  当导入 agentskills.io 规范文件时使用。",
+            "license: MIT",
+            "compatibility: Requires git and node >= 20",
+            "allowed-tools: Bash(git:*) Read",
+            "metadata:",
+            "  author: alice",
+            "  version: \"2.0\"",
+            "  source: https://example.com/skill",
+            "  nested:",
+            "    tier: official",
+            "tags: [yaml, metadata] # trailing comment on flow list",
+            "---",
+            "## 何时使用",
+            "导入标准技能",
+            "## 步骤",
+            "1. 解析标准头部",
+            "## 验证",
+            "导入成功",
+        ].join("\n");
+        const rMeta = await service.libraryImportSkillMd({ markdown: mdStandardMeta });
+        assert.equal(rMeta.saved, true, `Expected standard metadata SKILL.md to import, got: ${rMeta.error}`);
+        const sMeta = await service.libraryGet("std_meta_skill");
+        assert.ok(sMeta.description.includes("支持标准元数据的技能。") && sMeta.description.includes("agentskills.io"));
+        assert.ok(!sMeta.description.includes("block scalar"), "Trailing comment must NOT leak into description");
+        assert.deepEqual(sMeta.tags, ["yaml", "metadata"]);
+
+        // 2. Multiline quoted description with trailing `# comment`
+        const mdQuotedComment = [
+            "---",
+            "name: quoted_comment_skill",
+            'description: "多行引号描述第一行',
+            '  多行引号描述第二行" # trailing comment after quote',
+            "metadata: { author: bob, lang: zh } # flow mapping metadata",
+            "---",
+            "## 何时使用",
+            "测试",
+            "## 步骤",
+            "1. 测试",
+            "## 验证",
+            "通过",
+        ].join("\n");
+        const rQC = await service.libraryImportSkillMd({ markdown: mdQuotedComment });
+        assert.equal(rQC.saved, true, `Expected quoted multiline with comment to import, got: ${rQC.error}`);
+        const sQC = await service.libraryGet("quoted_comment_skill");
+        assert.equal(sQC.description, "多行引号描述第一行 多行引号描述第二行");
+
+        // 3. Plain multiline description with `# comment` after key and at line ends (preserving C# without space!)
+        const mdPlainComment = [
+            "---",
+            "name: plain_comment_skill",
+            "description: # header comment before multiline plain scalar",
+            "  调试 C# 构建脚本 # line 1 comment",
+            "  修复编译错误 # line 2 comment",
+            "---",
+            "## 何时使用",
+            "测试",
+            "## 步骤",
+            "1. 测试",
+            "## 验证",
+            "通过",
+        ].join("\n");
+        const rPC = await service.libraryImportSkillMd({ markdown: mdPlainComment });
+        assert.equal(rPC.saved, true, `Expected plain multiline with comments to import, got: ${rPC.error}`);
+        const sPC = await service.libraryGet("plain_comment_skill");
+        assert.equal(sPC.description, "调试 C# 构建脚本 修复编译错误");
+
+        // 4. Malformed descriptions MUST fail closed and NEVER be saved!
+        const malformedCases = [
+            "---\nname: bad_colon\ndescription: Fix error: unquoted colon\n---\n## 步骤\n1. x",
+            "---\nname: bad_sq\ndescription: 'don't save malformed single quote'\n---\n## 步骤\n1. x",
+            '---\nname: bad_esc\ndescription: "bad \\q escape"\n---\n## 步骤\n1. x',
+            '---\nname: bad_tail\ndescription: "closed" trailing_garbage\n---\n## 步骤\n1. x',
+            "---\nname: bad_block_comment\ndescription: |#no space before hash\n  text\n---\n## 步骤\n1. x",
+            "---\nname: bad_indent\ndescription: |4\n  only two spaces\n---\n## 步骤\n1. x",
+            "---\nname: bad_desc_list\ndescription:\n  - item1\n  - item2\n---\n## 步骤\n1. x",
+            "---\nname: bad_reserved\ndescription: @reserved_indicator\n---\n## 步骤\n1. x",
+            "---\nname: bad_dup\ndescription: first\ndescription: second\n---\n## 步骤\n1. x",
+            "---\nname: bad_tab\ndescription: |\n\ttab indented\n---\n## 步骤\n1. x",
+        ];
+        for (const md of malformedCases) {
+            const res = await service.libraryImportSkillMd({ markdown: md });
+            assert.equal(res.saved, false, `Malformed YAML description MUST NOT save:\n${md}`);
             assert.ok(typeof res.error === "string" && res.error.length > 0);
         }
     }],

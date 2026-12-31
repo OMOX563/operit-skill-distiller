@@ -7,6 +7,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.onRuntimeEvent = onRuntimeEvent;
 exports.tick = tick;
 exports.chatPage = chatPage;
+exports.chatPageForHost = chatPageForHost;
 exports.notifyJobCompletion = notifyJobCompletion;
 const model_js_1 = require("./model.js");
 const prompt_js_1 = require("./prompt.js");
@@ -35,10 +36,18 @@ function settleUnreachable(job, message) {
     if (first)
         (0, logger_js_1.logWarn)("subagent", "unreachable", { chat: job.chatId, agent: job.agentId, error: (0, lint_js_1.redactSecrets)(message) });
 }
+function sanitizeOutcomeForNotice(outcome) {
+    if (!outcome || typeof outcome !== "object")
+        return outcome;
+    const clean = (0, lint_js_1.redactDeep)(outcome);
+    if (typeof clean.id === "string")
+        clean.id = (0, lint_js_1.safeSkillLabel)(clean.id);
+    return clean;
+}
 async function notifyJobCompletion(job, response) {
     const noticeRaw = (0, model_js_1.buildCompletionNotice)({
-        skill: job.skill ? (0, lint_js_1.redactDeep)(job.skill) : undefined,
-        skills: Array.isArray(job.skills) ? (0, lint_js_1.redactDeep)(job.skills) : undefined,
+        skill: job.skill ? sanitizeOutcomeForNotice(job.skill) : undefined,
+        skills: Array.isArray(job.skills) ? job.skills.map(sanitizeOutcomeForNotice) : undefined,
         result: (0, lint_js_1.redactSecrets)(response),
     });
     const notice = noticeRaw ? { title: (0, lint_js_1.redactSecrets)(noticeRaw.title), message: (0, lint_js_1.redactSecrets)(noticeRaw.message) } : noticeRaw;
@@ -53,7 +62,7 @@ async function notifyJobCompletion(job, response) {
     const fields = {
         chat: job.chatId,
         title: notice.title,
-        id: job.skill?.id,
+        id: job.skill?.id ? (0, lint_js_1.safeSkillLabel)(job.skill.id) : undefined,
         action: job.skill?.action,
         version: job.skill?.version,
         skillsCount: Array.isArray(job.skills) && job.skills.length > 1 ? job.skills.length : undefined,
@@ -488,6 +497,18 @@ async function dispatch(job, config, current) {
         }
     }
     await (0, store_js_1.persistIfChanged)();
+}
+/**
+ * Captures the host-provided caller chat identity synchronously before any await
+ * and verifies that the caller owns an actively running (`spawned`) review task.
+ */
+function chatPageForHost(pageInput, limitInput, meta) {
+    const verifiedChatId = (0, runtime_js_1.resolveHostChatId)(meta);
+    if (!verifiedChatId) {
+        (0, logger_js_1.logWarn)("ipc", "chat-page-rejected", { chat: "-", reason: "unverified host chat identity" });
+        return Promise.resolve({ ok: false, error: "无法验证调用方会话身份，拒绝读取复盘对话摘录" });
+    }
+    return chatPage(verifiedChatId, pageInput, limitInput);
 }
 function chatPage(originChatIdInput, pageInput, limitInput) {
     const origin = typeof originChatIdInput === "string" ? originChatIdInput.trim() : "";

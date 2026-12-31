@@ -177,25 +177,37 @@ function libraryList(options = {}) {
             if (forModel && check.unsafe)
                 continue;
             const summary = (0, model_js_1.summarizeSkill)(skill);
-            if (!forModel && check.unsafe) {
-                summary.unsafe = true;
-                summary.unsafeAreas = check.areas;
+            if (!forModel) {
+                summary.displayId = (0, lint_js_1.safeSkillLabel)(skill.id);
+                if (check.unsafe) {
+                    summary.unsafe = true;
+                    summary.unsafeAreas = check.areas;
+                }
             }
             out.push(summary);
         }
         return out;
     });
 }
-function libraryGet(idInput) {
+function libraryGet(idInput, options = {}) {
     const id = typeof idInput === "string" ? idInput.trim() : "";
+    const allowUnsafe = options?.allowUnsafe === true;
     return (0, runtime_js_1.serial)(async () => {
         await (0, store_js_1.open)();
         await (0, sync_js_1.refreshSpaceIfStale)();
         const skill = (0, store_js_1.requireLibrary)().skills.find(item => item.id === id);
         if (!skill)
             return null;
-        const cloned = cloneSkill(skill);
         const check = (0, lint_js_1.inspectSkillSafety)(skill);
+        if (check.unsafe && !allowUnsafe) {
+            (0, logger_js_1.logWarn)("library", "get-blocked-unsafe", { id: (0, lint_js_1.safeSkillLabel)(id), areas: check.areas.join("/") });
+            return {
+                blocked: true,
+                error: `该技能含敏感凭据（${check.areas.join("/")}），仅允许在宿主验证的「经验沉淀技能库」页面查看`,
+            };
+        }
+        const cloned = cloneSkill(skill);
+        cloned.displayId = (0, lint_js_1.safeSkillLabel)(skill.id);
         if (check.unsafe) {
             cloned.unsafe = true;
             cloned.unsafeAreas = check.areas;
@@ -386,7 +398,12 @@ function pushHistory(skill, maxHistory) {
     skill.history = [...skill.history, snapshot].slice(-maxHistory);
 }
 function lintCandidate(input) {
-    const library = { skills: input.library.skills.filter(skill => !skill.archived && skill.id !== input.id) };
+    // Exclude archived AND isolated/unsafe skills so similarity hints never leak quarantined skill names.
+    const library = {
+        skills: input.library.skills.filter(skill => !skill.archived
+            && skill.id !== input.id
+            && !(0, lint_js_1.inspectSkillSafety)(skill).unsafe),
+    };
     return (0, lint_js_1.lintSkill)({
         id: input.id,
         description: input.description,
@@ -855,9 +872,10 @@ function libraryArchive(idInput, archived, originChatIdInput) {
                 await (0, store_js_1.persistIfChanged)();
             }
             await (0, store_js_1.persistLibraryIfChanged)();
-            (0, logger_js_1.logInfo)("library", "archive", { id, archived: next });
+            (0, logger_js_1.logInfo)("library", "archive", { id: (0, lint_js_1.safeSkillLabel)(id), archived: next });
         }
-        return { ok: true, id, archived: skill.archived };
+        const displayId = (0, lint_js_1.safeSkillLabel)(id);
+        return { ok: true, id: displayId, displayId, archived: skill.archived };
     });
 }
 function libraryDelete(idInput) {
@@ -868,21 +886,23 @@ function libraryDelete(idInput) {
         const current = (0, store_js_1.requireLibrary)();
         const index = current.skills.findIndex(item => item.id === id);
         if (index < 0) {
-            (0, logger_js_1.logWarn)("library", "not-found", (0, model_js_1.isValidSkillId)(id) ? { action: "delete", id } : { action: "delete", idChars: id.length });
+            (0, logger_js_1.logWarn)("library", "not-found", (0, model_js_1.isValidSkillId)(id) ? { action: "delete", id: (0, lint_js_1.safeSkillLabel)(id) } : { action: "delete", idChars: id.length });
             return { ok: false, error: "技能不存在" };
         }
         const wasOverflowPaused = runtime_js_1.ctx.spaceOverflowPaused === true;
         const removedSkill = current.skills[index];
         const useHashedTombstone = (0, lint_js_1.isSensitiveSkillId)(id) || (0, lint_js_1.inspectSkillSafety)(removedSkill).unsafe;
         current.skills.splice(index, 1);
+        runtime_js_1.ctx.remoteUnsafeSkills.delete(id);
         const now = Date.now();
+        const tombAt = Math.max(now, (typeof removedSkill.updatedAt === "number" ? removedSkill.updatedAt : 0) + 1);
         if (useHashedTombstone) {
             // Sync deletion using a non-reversible SHA-256 hash so sensitive skill names never leave the device.
             runtime_js_1.ctx.spaceTombstones.delete(id);
-            runtime_js_1.ctx.spaceTombstones.set((0, model_js_1.tombstoneHashFor)(id), now);
+            runtime_js_1.ctx.spaceTombstones.set((0, model_js_1.tombstoneHashFor)(id), tombAt);
         }
         else {
-            runtime_js_1.ctx.spaceTombstones.set(id, now);
+            runtime_js_1.ctx.spaceTombstones.set(id, tombAt);
         }
         if (wasOverflowPaused) {
             await (0, store_js_1.persistLibraryLocalOnly)();
@@ -891,8 +911,9 @@ function libraryDelete(idInput) {
         else {
             await (0, store_js_1.persistLibraryIfChanged)();
         }
-        (0, logger_js_1.logInfo)("library", "deleted", { id: (0, lint_js_1.safeSkillLabel)(id), hashed: useHashedTombstone || undefined, remaining: current.skills.length });
-        return { ok: true, id };
+        const displayId = (0, lint_js_1.safeSkillLabel)(id);
+        (0, logger_js_1.logInfo)("library", "deleted", { id: displayId, hashed: useHashedTombstone || undefined, remaining: current.skills.length });
+        return { ok: true, id: displayId, displayId };
     });
 }
 function librarySearch(options) {

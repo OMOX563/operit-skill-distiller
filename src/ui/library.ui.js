@@ -31,10 +31,12 @@ function Screen(ctx) {
     const [view, setView] = ctx.useState("sd.library.view", "list");
     const [detail, setDetail] = ctx.useState("sd.library.detail", null);
     const [confirmDeleteId, setConfirmDeleteId] = ctx.useState("sd.library.confirmDelete", "");
+    const [confirmPurgeHash, setConfirmPurgeHash] = ctx.useState("sd.library.confirmPurgeHash", "");
     const [busyId, setBusyId] = ctx.useState("sd.library.busy", "");
     const [syncWarning, setSyncWarning] = ctx.useState("sd.library.syncWarning", "");
     const [unsafeWarning, setUnsafeWarning] = ctx.useState("sd.library.unsafeWarning", "");
     const [unsafeIds, setUnsafeIds] = ctx.useState("sd.library.unsafeIds", []);
+    const [remoteUnsafeItems, setRemoteUnsafeItems] = ctx.useState("sd.library.remoteUnsafeItems", []);
     async function reload(force = false, refreshDetail = true) {
         if (loading || (loaded && !force))
             return;
@@ -46,12 +48,15 @@ function Screen(ctx) {
                 const syncState = await callMain({ action: "sync_status" });
                 setSyncWarning(syncState && syncState.paused && typeof syncState.message === "string" ? syncState.message : "");
                 setUnsafeWarning(syncState && typeof syncState.unsafeMessage === "string" ? syncState.unsafeMessage : "");
-                setUnsafeIds(syncState && Array.isArray(syncState.unsafeSkills) ? syncState.unsafeSkills.map(item => item.id) : []);
+                const allUnsafe = syncState && Array.isArray(syncState.unsafeSkills) ? syncState.unsafeSkills : [];
+                setUnsafeIds(allUnsafe.filter(item => !item.remoteBlocked).map(item => item.id));
+                setRemoteUnsafeItems(allUnsafe.filter(item => item.remoteBlocked === true && typeof item.idHash === "string" && item.idHash));
             }
             catch {
                 setSyncWarning("");
                 setUnsafeWarning("");
                 setUnsafeIds([]);
+                setRemoteUnsafeItems([]);
             }
             if (refreshDetail && detail) {
                 const fresh = await callMain({ action: "library_get", id: detail.id });
@@ -112,7 +117,7 @@ function Screen(ctx) {
             await reload(true);
         }
     }
-    async function toggleArchive(id, archived) {
+    async function toggleArchive(id, archived, displayId) {
         if (busyId)
             return;
         setBusyId(id);
@@ -122,7 +127,8 @@ function Screen(ctx) {
                 await ctx.showToast(result?.error || "操作失败");
             }
             else {
-                await ctx.showToast(result.archived ? `已归档技能 ${id}` : `已恢复技能 ${id}`);
+                const label = result.displayId || displayId || "目标技能";
+                await ctx.showToast(result.archived ? `已归档技能 ${label}` : `已恢复技能 ${label}`);
                 if (detail && detail.id === id)
                     setDetail({ ...detail, archived: result.archived === true });
             }
@@ -160,17 +166,18 @@ function Screen(ctx) {
             await reload(true);
         }
     }
-    async function removeSkill(id) {
+    async function removeSkill(id, displayId) {
         if (busyId)
             return;
         setBusyId(id);
         try {
-            const result = await callMain({ action: "library_delete", id });
+            const result = await callMain({ action: "library_delete", id, confirmed: true });
             if (!result || !result.ok) {
                 await ctx.showToast(result?.error || "删除失败");
             }
             else {
-                await ctx.showToast(`已删除技能 ${id}`);
+                const label = result.displayId || displayId || "目标技能";
+                await ctx.showToast(`已删除技能 ${label}`);
                 if (detail && detail.id === id) {
                     setDetail(null);
                     setView("list");
@@ -182,6 +189,29 @@ function Screen(ctx) {
         }
         finally {
             setConfirmDeleteId("");
+            setBusyId("");
+            setLoaded(false);
+            await reload(true, false);
+        }
+    }
+    async function purgeRemoteUnsafe(idHash, displayLabel) {
+        if (busyId)
+            return;
+        setBusyId(idHash);
+        try {
+            const result = await callMain({ action: "library_purge_remote_unsafe", idHash, confirmed: true });
+            if (!result || !result.ok) {
+                await ctx.showToast(result?.error || "移除共享副本失败");
+            }
+            else {
+                await ctx.showToast(`已从共享空间移除「${result.displayId || displayLabel || "隔离技能"}」`);
+            }
+        }
+        catch (error) {
+            await ctx.showToast(`移除共享副本失败：${messageOf(error)}`);
+        }
+        finally {
+            setConfirmPurgeHash("");
             setBusyId("");
             setLoaded(false);
             await reload(true, false);
@@ -203,7 +233,7 @@ function Screen(ctx) {
             metaParts.push("已停用（不再自动注入）");
         if (skill.suspicious)
             metaParts.push("可疑：失败次数≥成功");
-        if (skill.unsafe || (Array.isArray(unsafeIds) && unsafeIds.includes(skill.id)))
+        if (skill.unsafe || (Array.isArray(unsafeIds) && unsafeIds.includes(skill.displayId || skill.id)))
             metaParts.push("含凭据·仅本机");
         return UI.Card({
             key: `sd-skill-${skill.id}`,
@@ -218,7 +248,7 @@ function Screen(ctx) {
             UI.Column({ padding: 12, fillMaxWidth: true, spacing: 6 }, [
                 UI.Row({ fillMaxWidth: true, verticalAlignment: "center", spacing: 8 }, [
                     UI.Text({
-                        text: skill.id,
+                        text: skill.displayId || skill.id,
                         style: "bodyMedium",
                         fontWeight: "bold",
                         color: colors.onSurface,
@@ -228,20 +258,15 @@ function Screen(ctx) {
                         weightFill: false,
                     }),
                     UI.Switch({
-                        checked: skill.enabled && !skill.archived,
+                        checked: skill.enabled && !skill.archived && !skill.unsafe,
                         onCheckedChange: (value) => {
                             if (busy)
                                 return;
                             if (skill.unsafe) {
-            const areaText = Array.isArray(skill.unsafeAreas) && skill.unsafeAreas.length > 0 ? `（命中：${skill.unsafeAreas.join("/")}）` : "";
-            items.push(UI.Card({ key: "sd-detail-unsafe", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
-                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
-                    UI.Text({ text: `含敏感凭据，已隔离${areaText}`, style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
-                    UI.Text({ text: "该技能已从系统提示目录、模型工具与跨设备同步中隔离，仅限本机查看；请清理凭据或点击下方删除。", style: "bodySmall", color: colors.onErrorContainer }),
-                ]),
-            ]));
-        }
-        if (skill.archived) {
+                                void ctx.showToast("含敏感凭据已隔离：请先进入详情页清理或删除");
+                                return;
+                            }
+                            if (skill.archived) {
                                 void ctx.showToast("已归档：请进入详情页点「恢复归档」后再启用");
                                 return;
                             }
@@ -305,11 +330,47 @@ function Screen(ctx) {
             ]));
         }
         if (unsafeWarning) {
+            const warningChildren = [
+                UI.Text({ text: "发现含凭据旧技能（已隔离）", style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
+                UI.Text({ text: unsafeWarning, style: "bodySmall", color: colors.onErrorContainer }),
+            ];
+            if (Array.isArray(remoteUnsafeItems) && remoteUnsafeItems.length > 0) {
+                for (const item of remoteUnsafeItems) {
+                    const hash = item.idHash;
+                    const label = item.id || "[敏感技能名已遮盖]";
+                    const areaText = Array.isArray(item.areas) && item.areas.length > 0 ? `（${item.areas.join("/")}）` : "";
+                    const confirmingPurge = confirmPurgeHash === hash;
+                    const itemBusy = busyId === hash;
+                    warningChildren.push(UI.Row({ key: `sd-remote-unsafe-${hash}`, fillMaxWidth: true, verticalAlignment: "center", spacing: 8 }, [
+                        UI.Text({
+                            text: `共享副本：${label}${areaText}`,
+                            style: "labelSmall",
+                            color: colors.onErrorContainer,
+                            maxLines: 1,
+                            overflow: "ellipsis",
+                            weight: 1,
+                            weightFill: false,
+                        }),
+                        UI.OutlinedButton({
+                            onClick: () => {
+                                if (itemBusy)
+                                    return;
+                                if (!confirmingPurge) {
+                                    setConfirmPurgeHash(hash);
+                                    void ctx.showToast(`再点一次确认从共享空间移除「${label}」`);
+                                    return;
+                                }
+                                void purgeRemoteUnsafe(hash, label);
+                            },
+                            enabled: !itemBusy,
+                            height: 30,
+                            contentPadding: { horizontal: 10 },
+                        }, [UI.Text({ text: confirmingPurge ? "确认移除共享副本" : "移除共享副本", style: "labelSmall", fontSize: 11 })]),
+                    ]));
+                }
+            }
             items.push(UI.Card({ key: "sd-unsafe-warning", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
-                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
-                    UI.Text({ text: "含凭据旧技能已暂留本机（未跨设备同步）", style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
-                    UI.Text({ text: unsafeWarning, style: "bodySmall", color: colors.onErrorContainer }),
-                ]),
+                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 6 }, warningChildren),
             ]));
         }
         if (loading && !loaded) {
@@ -345,10 +406,11 @@ function Screen(ctx) {
         const files = Array.isArray(skill.files) ? skill.files : [];
         const history = Array.isArray(skill.history) ? skill.history : [];
         const tags = Array.isArray(skill.tags) ? skill.tags : [];
+        const safeLabel = skill.displayId || skill.id;
         items.push(UI.Row({ key: "sd-detail-header", fillMaxWidth: true, verticalAlignment: "center", spacing: 8 }, [
             UI.IconButton({ onClick: () => backToList(), icon: "arrowBack" }),
             UI.Column({ weight: 1, spacing: 2 }, [
-                UI.Text({ text: skill.id, style: "titleMedium", fontWeight: "bold", color: colors.onSurface, maxLines: 1, overflow: "ellipsis" }),
+                UI.Text({ text: safeLabel, style: "titleMedium", fontWeight: "bold", color: colors.onSurface, maxLines: 1, overflow: "ellipsis" }),
                 UI.Text({
                     text: `v${skill.version} · 更新于 ${formatTime(skill.updatedAt)} · 读取 ${skill.usage?.reads ?? skill.reads ?? 0} 次${(skill.usage?.lastReadAt ?? skill.lastReadAt) ? `（最近 ${formatTime(skill.usage?.lastReadAt ?? skill.lastReadAt)}）` : ""}${skill.sourceTitle ? ` · 来自「${skill.sourceTitle}」` : ""}`,
                     style: "labelSmall",
@@ -477,20 +539,15 @@ function Screen(ctx) {
                 }),
             ]),
             UI.Switch({
-                checked: skill.enabled && !skill.archived,
+                checked: skill.enabled && !skill.archived && !skill.unsafe,
                 onCheckedChange: (value) => {
                     if (busy)
                         return;
                     if (skill.unsafe) {
-            const areaText = Array.isArray(skill.unsafeAreas) && skill.unsafeAreas.length > 0 ? `（命中：${skill.unsafeAreas.join("/")}）` : "";
-            items.push(UI.Card({ key: "sd-detail-unsafe", containerColor: colors.errorContainer, elevation: 0, fillMaxWidth: true }, [
-                UI.Column({ padding: 12, fillMaxWidth: true, spacing: 4 }, [
-                    UI.Text({ text: `含敏感凭据，已隔离${areaText}`, style: "labelLarge", fontWeight: "bold", color: colors.onErrorContainer }),
-                    UI.Text({ text: "该技能已从系统提示目录、模型工具与跨设备同步中隔离，仅限本机查看；请清理凭据或点击下方删除。", style: "bodySmall", color: colors.onErrorContainer }),
-                ]),
-            ]));
-        }
-        if (skill.archived) {
+                        void ctx.showToast("含敏感凭据已隔离：请先清理凭据或删除");
+                        return;
+                    }
+                    if (skill.archived) {
                         void ctx.showToast("已归档：请先点「恢复归档」");
                         return;
                     }
@@ -503,7 +560,7 @@ function Screen(ctx) {
             UI.OutlinedButton({
                 onClick: () => {
                     if (!busy)
-                        void toggleArchive(skill.id, skill.archived !== true);
+                        void toggleArchive(skill.id, skill.archived !== true, safeLabel);
                 },
                 weight: 1,
                 height: 36,
@@ -517,10 +574,10 @@ function Screen(ctx) {
                     return;
                 if (!confirming) {
                     setConfirmDeleteId(skill.id);
-                    void ctx.showToast(`再点一次删除「${skill.id}」`);
+                    void ctx.showToast(`再点一次删除「${safeLabel}」`);
                     return;
                 }
-                void removeSkill(skill.id);
+                void removeSkill(skill.id, safeLabel);
             },
             enabled: !busy,
             fillMaxWidth: true,
