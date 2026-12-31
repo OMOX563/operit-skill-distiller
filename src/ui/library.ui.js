@@ -204,7 +204,10 @@ function Screen(ctx) {
                 await ctx.showToast(result?.error || "移除共享副本失败");
             }
             else {
-                await ctx.showToast(`已从共享空间移除「${result.displayId || displayLabel || "隔离技能"}」`);
+                const label = result.displayId || displayLabel || "隔离技能";
+                await ctx.showToast(result.replacedWithLocal
+                    ? `已用本机安全版本替换共享副本「${label}」`
+                    : `已从共享空间移除「${label}」`);
             }
         }
         catch (error) {

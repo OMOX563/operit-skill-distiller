@@ -127,23 +127,102 @@ function queueManual(chatIdInput, delayMinutes) {
         return result;
     });
 }
-const LIBRARY_UI_CONTEXT_PREFIX = `toolpkg_compose_dsl:${model_js_1.PLUGIN_ID}:skill_library:`;
+const LIBRARY_UI_MODULE_ID = "skill_library";
+const LIBRARY_UI_ROUTE_ID = `toolpkg:${model_js_1.PLUGIN_ID}:ui:${LIBRARY_UI_MODULE_ID}`;
+const UI_CONTEXT_PREFIXES = ["toolpkg_compose_dsl:", "toolpkg_compose:"];
+function isValidLibraryRouteSegment(segment) {
+    if (!segment || segment.startsWith(":"))
+        return false;
+    const lower = segment.toLowerCase();
+    const pkgLower = model_js_1.PLUGIN_ID.toLowerCase();
+    const modLower = LIBRARY_UI_MODULE_ID.toLowerCase();
+    const routeLower = LIBRARY_UI_ROUTE_ID.toLowerCase();
+    if (lower.startsWith("screen:") || lower.startsWith("legacy:")) {
+        const kind = lower.startsWith("screen:") ? "screen:" : "legacy:";
+        const allowed = [
+            `${kind}${pkgLower}:${modLower}`,
+            `${kind}${pkgLower}:${routeLower}`,
+            `${kind}${modLower}`,
+            `${kind}${routeLower}`,
+        ];
+        return allowed.some(expected => lower === expected || (lower.startsWith(`${expected}:`) && segment.slice(expected.length + 1).trim().length > 0));
+    }
+    if (lower.startsWith("toolpkg:")) {
+        if (lower === routeLower)
+            return true;
+        if (!lower.startsWith(`${routeLower}:`))
+            return false;
+        return isValidLibraryRouteSegment(segment.slice(routeLower.length + 1));
+    }
+    if (lower.startsWith("ui:")) {
+        const uiExpected = `ui:${modLower}`;
+        if (lower === uiExpected)
+            return true;
+        if (!lower.startsWith(`${uiExpected}:`))
+            return false;
+        return isValidLibraryRouteSegment(segment.slice(uiExpected.length + 1));
+    }
+    return segment.trim().length > 0;
+}
 /**
  * Verifies that an IPC call originated from this plugin's host-mounted Compose DSL
- * skill-library UI route (`toolpkg_compose_dsl:com.operit2.skill_distiller:skill_library:<instanceId>`).
+ * skill-library UI page using the host-provided package, module, and route segments
+ * (supporting Operit2 `toolpkg_compose_dsl:` / `toolpkg_compose:` keys, 3-segment
+ * `<prefix><pkg>:<module>` keys, `screen:`/`legacy:` route segments, and full
+ * `toolpkg:<pkg>:ui:skill_library` route segments while rejecting non-UI callers
+ * and any other UI module or route).
  */
 function isVerifiedLibraryUi(meta) {
     if (!meta || typeof meta !== "object")
         return false;
+    const pkg = typeof meta.packageTarget === "string" && meta.packageTarget.trim()
+        ? meta.packageTarget.trim()
+        : "";
+    if (pkg && pkg.toLowerCase() !== model_js_1.PLUGIN_ID.toLowerCase())
+        return false;
     const caller = typeof meta.callerContextKey === "string" ? meta.callerContextKey.trim() : "";
-    if (!caller.startsWith(LIBRARY_UI_CONTEXT_PREFIX))
+    if (!caller)
         return false;
-    const instanceId = caller.slice(LIBRARY_UI_CONTEXT_PREFIX.length).trim();
-    if (!instanceId)
+    const lowerCaller = caller.toLowerCase();
+    const matchedPrefix = UI_CONTEXT_PREFIXES.find(prefix => lowerCaller.startsWith(prefix));
+    if (!matchedPrefix)
         return false;
-    if (typeof meta.packageTarget === "string" && meta.packageTarget.trim() && meta.packageTarget.trim() !== model_js_1.PLUGIN_ID)
+    const afterPrefix = caller.slice(matchedPrefix.length);
+    const afterPrefixLower = afterPrefix.toLowerCase();
+    const pkgPrefix = `${model_js_1.PLUGIN_ID}:`;
+    const modLower = LIBRARY_UI_MODULE_ID.toLowerCase();
+    const routeLower = LIBRARY_UI_ROUTE_ID.toLowerCase();
+    // 0. Direct full routeId without separate `<pkg>:` segment (`toolpkg_compose[_dsl]:toolpkg:<pkg>:ui:skill_library[:...]`).
+    if (afterPrefixLower === routeLower)
+        return true;
+    if (afterPrefixLower.startsWith(`${routeLower}:`))
+        return isValidLibraryRouteSegment(afterPrefix.slice(LIBRARY_UI_ROUTE_ID.length + 1));
+    if (!afterPrefixLower.startsWith(pkgPrefix.toLowerCase()))
         return false;
-    return true;
+    const rest = afterPrefix.slice(pkgPrefix.length);
+    if (!rest)
+        return false;
+    const restLower = rest.toLowerCase();
+    const uiModLower = `ui:${modLower}`;
+    // 1. Module segment is `skill_library` (exact or followed by `:<routeSegment>[:<ownerId>]`).
+    if (restLower === modLower)
+        return true;
+    if (restLower.startsWith(`${modLower}:`))
+        return isValidLibraryRouteSegment(rest.slice(LIBRARY_UI_MODULE_ID.length + 1));
+    // 2. Module/route segment is full routeId `toolpkg:<pkg>:ui:skill_library`.
+    if (restLower === routeLower)
+        return true;
+    if (restLower.startsWith(`${routeLower}:`))
+        return isValidLibraryRouteSegment(rest.slice(LIBRARY_UI_ROUTE_ID.length + 1));
+    // 3. Route segment is `ui:skill_library`.
+    if (restLower === uiModLower)
+        return true;
+    if (restLower.startsWith(`${uiModLower}:`))
+        return isValidLibraryRouteSegment(rest.slice(uiModLower.length + 1));
+    // 4. Direct structured route segment `screen:<pkg>:skill_library[:<ownerId>]` / `legacy:...`.
+    if (restLower.startsWith("screen:") || restLower.startsWith("legacy:"))
+        return isValidLibraryRouteSegment(rest);
+    return false;
 }
 function libraryPurgeRemoteUnsafe(idHashInput) {
     return (0, runtime_js_1.serial)(async () => {

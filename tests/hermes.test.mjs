@@ -1202,4 +1202,114 @@ export const hermesTests = [
             assert.ok(typeof res.error === "string" && res.error.length > 0);
         }
     }],
+
+    ["HERMES-12: YAML 1.2 Chinese metadata keys/values accepted & boolean/numeric/null descriptions strictly rejected", async () => {
+        createMockHost(null, null);
+
+        // 1. Valid Chinese metadata keys, nested blocks, sequence-of-mappings with quoted `#`, flow mapping with empty null value, and `...` YAML doc end
+        const mdChineseMeta = [
+            "---",
+            "name: zh_meta_skill",
+            "description: |-",
+            "  支持合法中文元数据字段的技能导入。",
+            "  包含嵌套映射、列表与流式映射。",
+            "元数据:",
+            "  作者: 张三",
+            "  是否启用: true",
+            "  权重: 10",
+            "  版本: 2.5",
+            "  条目:",
+            '    - 名称: "规则一 # 保留井号"',
+            "      数量: 2",
+            "    - 名称: 规则二",
+            "      备注: null",
+            "metadata:",
+            "  作者: 李四",
+            "  来源: https://example.com/zh",
+            "  流式: { 维护者: 王五, 标签: [工具, 中文], 留空: }",
+            "tags: [工具, 中文元数据]",
+            "...",
+            "## 何时使用",
+            "导入包含中文元数据的标准 SKILL.md",
+            "## 步骤",
+            "1. 解析 YAML 1.2 头部",
+            "## 验证",
+            "导入成功且保留完整描述",
+        ].join("\n");
+        const rZh = await service.libraryImportSkillMd({ markdown: mdChineseMeta });
+        assert.equal(rZh.saved, true, `Valid Chinese YAML 1.2 metadata MUST import, got: ${rZh.error}`);
+        const sZh = await service.libraryGet("zh_meta_skill");
+        assert.ok(sZh.description.includes("支持合法中文元数据字段的技能导入。"));
+        assert.deepEqual(sZh.tags, ["工具", "中文元数据"]);
+
+        // 2. Quoted boolean/numeric strings & block scalar numbers ARE strings in YAML 1.2 and should be accepted
+        const mdQuotedScalar = [
+            "---",
+            "name: quoted_bool_desc",
+            'description: "true"',
+            "---",
+            "## 何时使用",
+            "测试",
+            "## 步骤",
+            "1. 执行",
+            "## 验证",
+            "通过",
+        ].join("\n");
+        assert.equal((await service.libraryImportSkillMd({ markdown: mdQuotedScalar })).saved, true);
+
+        const mdBlockNumDesc = [
+            "---",
+            "name: block_num_desc",
+            "description: |-",
+            "  12345",
+            "---",
+            "## 何时使用",
+            "测试",
+            "## 步骤",
+            "1. 执行",
+            "## 验证",
+            "通过",
+        ].join("\n");
+        const rBlkNum = await service.libraryImportSkillMd({ markdown: mdBlockNumDesc });
+        assert.equal(rBlkNum.saved, true);
+        assert.equal((await service.libraryGet("block_num_desc")).description, "12345");
+
+        // 3. Unquoted boolean, numeric, null, and whitespace-only descriptions (and names) MUST be rejected per YAML 1.2 Core Schema!
+        const nonStringDescs = [
+            "description: true",
+            "description: True",
+            "description: TRUE",
+            "description: false",
+            "description: False",
+            "description: FALSE",
+            "description: 123",
+            "description: -42",
+            "description: +99",
+            "description: 3.14",
+            "description: 1e5",
+            "description: 0x1a",
+            "description: 0o77",
+            "description: .inf",
+            "description: -.Inf",
+            "description: .nan",
+            "description: null",
+            "description: ~",
+            "description:",
+            'description: "   "',
+            "description: ''",
+        ];
+        for (const descLine of nonStringDescs) {
+            const md = `---\nname: reject_non_str\n${descLine}\n---\n## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过`;
+            const res = await service.libraryImportSkillMd({ markdown: md });
+            assert.equal(res.saved, false, `Non-string/empty YAML 1.2 description MUST be rejected: ${descLine}`);
+            assert.ok(String(res.error || "").includes("description"), `Expected description error for ${descLine}, got: ${res.error}`);
+        }
+
+        // Also reject boolean/numeric name
+        for (const nameLine of ["name: true", "name: 123", "name: null"]) {
+            const md = `---\n${nameLine}\ndescription: 合法描述\n---\n## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过`;
+            const res = await service.libraryImportSkillMd({ markdown: md });
+            assert.equal(res.saved, false, `Non-string YAML 1.2 name MUST be rejected: ${nameLine}`);
+        }
+    }],
 ];

@@ -1232,6 +1232,27 @@ function findClosingQuotedIndex(text, quote) {
     }
     return -1;
 }
+function resolveYamlCoreScalar(raw) {
+    if (raw === "" || /^(?:null|Null|NULL|~)$/.test(raw))
+        return null;
+    if (/^(?:true|True|TRUE)$/.test(raw))
+        return true;
+    if (/^(?:false|False|FALSE)$/.test(raw))
+        return false;
+    if (/^[-+]?[0-9]+$/.test(raw))
+        return Number(raw);
+    if (/^0o[0-7]+$/.test(raw))
+        return parseInt(raw.slice(2), 8);
+    if (/^0x[0-9a-fA-F]+$/.test(raw))
+        return parseInt(raw.slice(2), 16);
+    if (/^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/.test(raw))
+        return Number(raw);
+    if (/^[-+]?\.(?:inf|Inf|INF)$/.test(raw))
+        return raw.startsWith("-") ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+    if (/^\.(?:nan|NaN|NAN)$/.test(raw))
+        return Number.NaN;
+    return raw;
+}
 function validatePlainScalar(value, fieldLabel) {
     if (!value)
         return null;
@@ -1305,19 +1326,28 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
             const keyRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
             if (keyRes.error)
                 return keyRes;
-            if (typeof keyRes.value !== "string" || !keyRes.value.trim())
+            const keyStr = keyRes.value === null || keyRes.value === undefined ? "" : String(keyRes.value).trim();
+            if (!keyStr)
                 return { error: `frontmatter 流式映射键非法（字段 ${fieldLabel}）` };
             pos = keyRes.next;
             skipWs();
             if (pos >= src.length || src[pos] !== ":")
                 return { error: `frontmatter 流式映射缺少冒号（字段 ${fieldLabel}）` };
             pos += 1;
-            const valRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
-            if (valRes.error)
-                return valRes;
-            obj[keyRes.value.trim()] = valRes.value;
-            pos = valRes.next;
             skipWs();
+            let val;
+            if (pos < src.length && (src[pos] === "," || src[pos] === "}")) {
+                val = null;
+            }
+            else {
+                const valRes = parseYamlFlowValue(src, pos, fieldLabel, depth + 1);
+                if (valRes.error)
+                    return valRes;
+                val = valRes.value;
+                pos = valRes.next;
+                skipWs();
+            }
+            obj[keyStr] = val;
             if (pos < src.length && src[pos] === ",") {
                 pos += 1;
                 skipWs();
@@ -1359,7 +1389,7 @@ function parseYamlFlowValue(src, pos, fieldLabel, depth) {
     const plainErr = validatePlainScalar(text, fieldLabel);
     if (plainErr)
         return { error: plainErr };
-    return { value: text, next: end };
+    return { value: resolveYamlCoreScalar(text), next: end };
 }
 function findFlowEnd(text) {
     let depth = 0;
@@ -1444,10 +1474,34 @@ function parseYamlKeyLine(trimmed) {
             return null;
         return { key: parsedKey.value.trim(), rest: colonMatch[1] ?? "" };
     }
-    const kv = trimmed.match(/^([A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
-    if (!kv)
+    // YAML 1.2 plain mapping key: supports Unicode/Chinese characters, digits, punctuation,
+    // and internal spaces up to the first `:` followed by whitespace or end-of-line.
+    const first = trimmed[0];
+    if (first === "#" || first === "-" && (trimmed.length === 1 || trimmed[1] === " " || trimmed[1] === "\t")
+        || first === "?" || first === ":" || first === "," || first === "[" || first === "]"
+        || first === "{" || first === "}" || first === "@" || first === "`" || first === "%"
+        || first === "!" || first === "&" || first === "*") {
         return null;
-    return { key: kv[1].trim(), rest: kv[2] ?? "" };
+    }
+    let colonAt = -1;
+    for (let i = 0; i < trimmed.length; i++) {
+        const ch = trimmed[i];
+        if (ch === "#" && i > 0 && (trimmed[i - 1] === " " || trimmed[i - 1] === "\t"))
+            break;
+        if (ch === "[" || ch === "]" || ch === "{" || ch === "}")
+            return null;
+        if (ch === ":" && (i + 1 === trimmed.length || trimmed[i + 1] === " " || trimmed[i + 1] === "\t")) {
+            colonAt = i;
+            break;
+        }
+    }
+    if (colonAt <= 0)
+        return null;
+    const key = trimmed.slice(0, colonAt).trim();
+    if (!key)
+        return null;
+    const rest = trimmed.slice(colonAt + 1).replace(/^[ \t]+/, "");
+    return { key, rest };
 }
 function parseYamlFrontmatter(headerText) {
     const rawLines = headerText.split("\n");
@@ -1591,7 +1645,7 @@ function parseYamlFrontmatter(headerText) {
         if (!withoutComment) {
             const look = nextMeaningful(startIdx + 1);
             if (!look)
-                return { value: "", nextIdx: startIdx };
+                return { value: null, nextIdx: startIdx };
             if (look.info.hasTabIndent)
                 return { error: `frontmatter 第 ${look.idx + 1} 行使用了 Tab 缩进（字段 ${fieldLabel}）` };
             // YAML allows sequence `- item` at same indent as parent mapping key or indented deeper.
@@ -1603,7 +1657,7 @@ function parseYamlFrontmatter(headerText) {
                 return { value: seq.value, nextIdx: seq.nextIdx };
             }
             if (look.info.spaces <= parentIndent)
-                return { value: "", nextIdx: startIdx };
+                return { value: null, nextIdx: startIdx };
             // Indented block mapping?
             if (parseYamlKeyLine(look.info.content)) {
                 const map = parseBlockMapping(look.idx, look.info.spaces, depth + 1);
@@ -1650,7 +1704,7 @@ function parseYamlFrontmatter(headerText) {
                 }
                 i += 1;
             }
-            return { value: parts.join("").trim(), nextIdx: i };
+            return { value: resolveYamlCoreScalar(parts.join("").trim()), nextIdx: i };
         }
         // 5. Plain scalar on key line, optionally followed by indented continuation lines (with trailing `# comment` support).
         const firstErr = validatePlainScalar(withoutComment, fieldLabel);
@@ -1686,7 +1740,7 @@ function parseYamlFrontmatter(headerText) {
             }
             i += 1;
         }
-        return { value: parts.join("").trim(), nextIdx: i };
+        return { value: resolveYamlCoreScalar(parts.join("").trim()), nextIdx: i };
     };
     const parseBlockSequence = (startIdx, seqIndent, fieldLabel, depth) => {
         if (depth > 8)
@@ -1710,10 +1764,9 @@ function parseYamlFrontmatter(headerText) {
             if (!itemMatch)
                 break;
             const itemRest = itemMatch[1] ?? "";
-            const itemClean = stripYamlLineComment(itemRest.trim());
-            if (itemClean && parseYamlKeyLine(itemClean)) {
+            const inlineKv = parseYamlKeyLine(itemRest.trim());
+            if (inlineKv) {
                 // Sequence item is an inline-started block mapping (e.g. `- name: foo\n  val: bar`).
-                const inlineKv = parseYamlKeyLine(itemClean);
                 const itemIndent = seqIndent + 2;
                 const obj = {};
                 const firstVal = parseValueFromRest(inlineKv.rest, i, itemIndent, `${fieldLabel}[].${inlineKv.key}`, depth + 1);
@@ -1726,7 +1779,11 @@ function parseYamlFrontmatter(headerText) {
                     const tailMap = parseBlockMapping(more.idx, more.info.spaces, depth + 1);
                     if (tailMap.error)
                         return tailMap;
-                    Object.assign(obj, tailMap.value);
+                    for (const [k, v] of Object.entries(tailMap.value)) {
+                        if (Object.prototype.hasOwnProperty.call(obj, k))
+                            return { error: `frontmatter 列表映射项包含重复字段：${k}` };
+                        obj[k] = v;
+                    }
                     lastIdx = tailMap.nextIdx;
                 }
                 items.push(obj);
@@ -1789,7 +1846,7 @@ function parseYamlFrontmatter(headerText) {
     return { value: root.value };
 }
 function validateListField(raw, fieldName) {
-    if (raw === undefined || raw === "")
+    if (raw === undefined || raw === null || raw === "")
         return { value: undefined };
     if (typeof raw === "string")
         return { value: raw };
@@ -1802,9 +1859,10 @@ function validateListField(raw, fieldName) {
 }
 /**
  * Parses a standard YAML-frontmatter SKILL.md document into librarySave input.
- * Supports standard YAML 1.2 frontmatter (nested metadata blocks, block scalars
- * with chomping/indent in either order, trailing `# comments`, multiline quoted
- * and plain scalars, flow collections) and fails closed on any YAML syntax error.
+ * Supports standard YAML 1.2 Core Schema frontmatter (including Unicode/Chinese
+ * metadata keys, nested metadata blocks, block scalars with chomping/indent in
+ * either order, trailing `# comments`, multiline quoted and plain scalars, flow
+ * collections) and strictly requires `name` and `description` to be non-empty strings.
  */
 function parseSkillMarkdown(raw) {
     if (typeof raw !== "string" || !raw.trim())
@@ -1812,7 +1870,7 @@ function parseSkillMarkdown(raw) {
     if (raw.length > 50000)
         return { error: "markdown 体积过大（上限 50000 字符）" };
     const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
-    const match = normalized.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n([\s\S]*))?$/);
+    const match = normalized.match(/^---[ \t]*\n([\s\S]*?)\n(?:---|\.\.\.)[ \t]*(?:\n([\s\S]*))?$/);
     if (!match)
         return { error: "缺少标准 YAML frontmatter（需以 --- 包裹 name 与 description）" };
     const parsedHeader = parseYamlFrontmatter(match[1]);
@@ -1820,15 +1878,15 @@ function parseSkillMarkdown(raw) {
         return { error: parsedHeader.error };
     const fields = parsedHeader.value;
     const body = (match[2] ?? "").trim();
-    if (fields.name === undefined)
+    if (fields.name === undefined || fields.name === null)
         return { error: "frontmatter 缺少 name" };
     if (typeof fields.name !== "string" || !fields.name.trim())
         return { error: "frontmatter 字段 name 必须为非空字符串" };
-    if (fields.description === undefined)
+    if (fields.description === undefined || fields.description === null)
         return { error: "frontmatter 缺少 description" };
     if (typeof fields.description !== "string" || !fields.description.trim())
         return { error: "frontmatter 字段 description 必须为非空字符串" };
-    if (fields.category !== undefined && typeof fields.category !== "string")
+    if (fields.category !== undefined && fields.category !== null && typeof fields.category !== "string")
         return { error: "frontmatter 字段 category 必须为字符串" };
     const tags = validateListField(fields.tags, "tags");
     if (tags.error)

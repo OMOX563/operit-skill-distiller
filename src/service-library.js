@@ -892,10 +892,12 @@ function libraryDelete(idInput) {
         const wasOverflowPaused = runtime_js_1.ctx.spaceOverflowPaused === true;
         const removedSkill = current.skills[index];
         const useHashedTombstone = (0, lint_js_1.isSensitiveSkillId)(id) || (0, lint_js_1.inspectSkillSafety)(removedSkill).unsafe;
+        const remoteEntry = runtime_js_1.ctx.remoteUnsafeSkills.get(id);
         current.skills.splice(index, 1);
         runtime_js_1.ctx.remoteUnsafeSkills.delete(id);
         const now = Date.now();
-        const tombAt = Math.max(now, (typeof removedSkill.updatedAt === "number" ? removedSkill.updatedAt : 0) + 1);
+        const remoteUpdatedAt = typeof remoteEntry?.skill?.updatedAt === "number" ? remoteEntry.skill.updatedAt : 0;
+        const tombAt = Math.max(now, (typeof removedSkill.updatedAt === "number" ? removedSkill.updatedAt : 0) + 1, remoteUpdatedAt + 1);
         if (useHashedTombstone) {
             // Sync deletion using a non-reversible SHA-256 hash so sensitive skill names never leave the device.
             runtime_js_1.ctx.spaceTombstones.delete(id);

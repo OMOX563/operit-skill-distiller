@@ -463,21 +463,107 @@ function parseHeaderArrayItems(arrayLiteral) {
     flush();
     return items;
 }
-function isHeaderItemPlaceholder(item) {
+const SET_COOKIE_NON_SECRET_ATTRS = new Set([
+    "path",
+    "domain",
+    "expires",
+    "max-age",
+    "samesite",
+    "priority",
+    "partitioned",
+    "secure",
+    "httponly",
+]);
+function unwrapCookieToken(raw) {
+    let val = String(raw || "").trim();
+    if (val.length >= 4 && ((val.startsWith('\\"') && val.endsWith('\\"')) || (val.startsWith("\\'") && val.endsWith("\\'"))))
+        val = val.slice(2, -2).trim();
+    else if (val.length >= 2 && ((val[0] === '"' && val[val.length - 1] === '"')
+        || (val[0] === "'" && val[val.length - 1] === "'")
+        || (val[0] === "`" && val[val.length - 1] === "`")
+        || (val[0] === "“" && val[val.length - 1] === "”")
+        || (val[0] === "‘" && val[val.length - 1] === "’")
+        || (val[0] === "「" && val[val.length - 1] === "」")))
+        val = val.slice(1, -1).trim();
+    return val;
+}
+/**
+ * Checks EVERY `;`-separated key=value pair inside a `Cookie` or `Set-Cookie` value.
+ * Returns true ONLY when every non-attribute pair's value is empty or a complete placeholder.
+ */
+function isCookieHeaderSafe(rawCookieValue, isSetCookie) {
+    const outer = unwrapCookieToken(rawCookieValue);
+    if (!outer || PLACEHOLDER_VALUE.test(outer))
+        return true;
+    const segments = outer.split(";");
+    for (const rawSeg of segments) {
+        const seg = rawSeg.trim();
+        if (!seg)
+            continue;
+        const eqIdx = seg.indexOf("=");
+        if (eqIdx > 0) {
+            const key = unwrapCookieToken(seg.slice(0, eqIdx)).toLowerCase();
+            if (isSetCookie && SET_COOKIE_NON_SECRET_ATTRS.has(key))
+                continue;
+            const rhs = unwrapCookieToken(seg.slice(eqIdx + 1));
+            if (rhs && !PLACEHOLDER_VALUE.test(rhs))
+                return false;
+        }
+        else {
+            const bare = unwrapCookieToken(seg);
+            if (isSetCookie && SET_COOKIE_NON_SECRET_ATTRS.has(bare.toLowerCase()))
+                continue;
+            if (bare && !PLACEHOLDER_VALUE.test(bare))
+                return false;
+        }
+    }
+    return true;
+}
+function extractCookieHeaderSpan(text, matchIndex, valStart, closeSlashes, closeQuote) {
+    const lineEnd = findLineEnd(text, valStart);
+    if (valStart >= lineEnd)
+        return { value: "", nextPos: lineEnd };
+    const prevChar = matchIndex > 0 ? text[matchIndex - 1] : "";
+    const openQuote = (prevChar === '"' || prevChar === "'" || prevChar === "`") ? prevChar : "";
+    const openSlashCount = openQuote ? countPrecedingBackslashes(text, matchIndex - 1) : 0;
+    const openEscaped = openQuote !== "" && openSlashCount % 2 === 1;
+    const closeEscaped = closeQuote !== "" && closeSlashes.length % 2 === 1;
+    if (openQuote !== "" && closeQuote === "") {
+        const span = scanOuterQuoted(text, valStart, lineEnd, openQuote, openEscaped);
+        return { value: text.slice(valStart, span.end), nextPos: span.end + (span.closed ? span.closingLen : 0) };
+    }
+    const escapedValOpen = (openEscaped || closeEscaped)
+        && valStart + 1 < lineEnd
+        && text[valStart] === "\\"
+        && (text[valStart + 1] === '"' || text[valStart + 1] === "'");
+    const directQuote = MATCHING_CLOSE_QUOTE[text[valStart]] !== undefined ? text[valStart] : "";
+    if (escapedValOpen || directQuote) {
+        const valQuote = escapedValOpen ? text[valStart + 1] : directQuote;
+        const valOpenLen = escapedValOpen ? 2 : 1;
+        const innerStart = valStart + valOpenLen;
+        const span = scanOuterQuoted(text, innerStart, lineEnd, valQuote, escapedValOpen);
+        const structuredKey = openQuote !== "" && closeQuote !== "";
+        const afterClose = span.closed ? text.slice(span.end + span.closingLen, lineEnd) : "";
+        const isParamQuoteNotOuter = !structuredKey && span.closed && HEADER_CONTINUATION.test(afterClose);
+        if (!isParamQuoteNotOuter) {
+            return { value: text.slice(innerStart, span.end), nextPos: span.end + (span.closed ? span.closingLen : 0) };
+        }
+    }
+    return { value: text.slice(valStart, lineEnd), nextPos: lineEnd };
+}
+function isHeaderItemPlaceholder(item, headerName = "") {
     const val = String(item || "").trim();
     if (!val || PLACEHOLDER_VALUE.test(val))
         return true;
+    const hdr = String(headerName || "").toLowerCase();
+    if (hdr === "cookie" || hdr === "set-cookie")
+        return isCookieHeaderSafe(val, hdr === "set-cookie");
     const scheme = val.match(/^(?:Bearer|Basic|Digest|Token|ApiKey|Api-Key|OAuth|Signature|HMAC)\s+(.+)$/i);
-    if (scheme && PLACEHOLDER_VALUE.test(scheme[1].trim()))
+    if (scheme && PLACEHOLDER_VALUE.test(unwrapCookieToken(scheme[1])))
         return true;
-    // Cookie/session list items such as `sid=<你的 cookie>; Path=/; HttpOnly`
-    const firstPart = val.split(";")[0].trim();
-    const eqIdx = firstPart.indexOf("=");
-    if (eqIdx > 0) {
-        const rhs = firstPart.slice(eqIdx + 1).trim();
-        if (!rhs || PLACEHOLDER_VALUE.test(rhs))
-            return true;
-    }
+    // Generic `;`-delimited key=value list (e.g. X-Cookie / X-Session-Cookie): EVERY pair must be a placeholder.
+    if (val.includes("="))
+        return isCookieHeaderSafe(val, false);
     return false;
 }
 /**
@@ -588,7 +674,8 @@ function scanSecrets(text) {
             blockers.push(`疑似包含${item.label}`);
     }
     // Check array-valued sensitive headers (single-line, multiline after colon-newline,
-    // and YAML indented sequences) item by item across the full array.
+    // and YAML indented sequences) item by item across the full array, AND check every
+    // single key=value pair inside non-array Cookie / Set-Cookie headers.
     SENSITIVE_HEADER_PREFIX.lastIndex = 0;
     let hdrMatch = SENSITIVE_HEADER_PREFIX.exec(text);
     while (hdrMatch) {
@@ -597,7 +684,7 @@ function scanSecrets(text) {
         if (valStart < text.length && text[valStart] === "[" && !text.slice(valStart).toLowerCase().startsWith(REDACTED_TEXT)) {
             const arr = scanHeaderArray(text, valStart, text.length);
             const items = parseHeaderArrayItems(text.slice(valStart, arr.end));
-            const hasRealCred = items.some(item => !isHeaderItemPlaceholder(item));
+            const hasRealCred = items.some(item => !isHeaderItemPlaceholder(item, headerName));
             if (hasRealCred) {
                 blockers.push(`疑似包含数组形式敏感请求头凭据（${headerName}），请改用占位符`);
                 break;
@@ -607,12 +694,20 @@ function scanSecrets(text) {
         else if (valStart < text.length) {
             const yamlList = scanYamlHeaderList(text, valStart);
             if (yamlList) {
-                const hasRealCred = yamlList.items.some(item => !isHeaderItemPlaceholder(item));
+                const hasRealCred = yamlList.items.some(item => !isHeaderItemPlaceholder(item, headerName));
                 if (hasRealCred) {
                     blockers.push(`疑似包含数组形式敏感请求头凭据（${headerName}），请改用占位符`);
                     break;
                 }
                 SENSITIVE_HEADER_PREFIX.lastIndex = yamlList.end;
+            }
+            else if (headerName === "cookie" || headerName === "set-cookie") {
+                const { value: rawCookieVal, nextPos } = extractCookieHeaderSpan(text, hdrMatch.index, valStart, hdrMatch[2] || "", hdrMatch[3] || "");
+                if (rawCookieVal && !isCookieHeaderSafe(rawCookieVal, headerName === "set-cookie")) {
+                    blockers.push(`疑似包含 Cookie 凭据（${headerName}），请确保所有键值对均使用占位符`);
+                    break;
+                }
+                SENSITIVE_HEADER_PREFIX.lastIndex = nextPos;
             }
         }
         hdrMatch = SENSITIVE_HEADER_PREFIX.exec(text);
@@ -660,15 +755,10 @@ function scanSecrets(text) {
         while (cookieMatch) {
             const rawVal = String(cookieMatch[2] ?? cookieMatch[3] ?? cookieMatch[4] ?? cookieMatch[5] ?? "").trim();
             const isCookieFile = cookieMatch[5] !== undefined && /\.(?:txt|jar|cookie|cookies)$/i.test(rawVal) && !rawVal.includes("=");
-            if (rawVal && !isCookieFile && !PLACEHOLDER_VALUE.test(rawVal)) {
-                // Allow complete placeholders inside `k=<placeholder>` pairs too.
-                const eqIdx = rawVal.indexOf("=");
-                const pairVal = eqIdx >= 0 ? rawVal.slice(eqIdx + 1).trim() : rawVal;
-                if (!PLACEHOLDER_VALUE.test(pairVal)) {
-                    blockers.push("疑似包含命令行 Cookie 凭据（--cookie/-b）");
-                    cookieBlocked = true;
-                    break;
-                }
+            if (rawVal && !isCookieFile && !isCookieHeaderSafe(rawVal, false)) {
+                blockers.push("疑似包含命令行 Cookie 凭据（--cookie/-b）");
+                cookieBlocked = true;
+                break;
             }
             cookieMatch = cookieRe.exec(text);
         }
@@ -698,8 +788,24 @@ function scanSecrets(text) {
             ? (match[2] ?? "")
             : (match[4] ?? match[5] ?? match[6] ?? match[7] ?? match[8] ?? match[9] ?? match[10] ?? match[11] ?? match[12] ?? match[13] ?? match[14] ?? match[15] ?? "")).trim();
         let placeholder = PLACEHOLDER_VALUE.test(value);
-        // Allow documented auth header placeholders like `Authorization: Bearer <你的 token>` or
-        // `Authorization: Basic <base64>` when the scheme is followed exclusively by a complete placeholder.
+        // Allow documented auth/cookie header placeholders when ALL values are complete placeholders.
+        if (!placeholder && (keyword === "cookie" || keyword === "set-cookie")) {
+            if (quoted) {
+                if (isCookieHeaderSafe(value, keyword === "set-cookie"))
+                    placeholder = true;
+            }
+            else {
+                const valStart = match.index + match[0].length - value.length;
+                let keyStart = match.index;
+                if (text[keyStart] === "\\" && (text[keyStart + 1] === '"' || text[keyStart + 1] === "'"))
+                    keyStart += 2;
+                else if (text[keyStart] === '"' || text[keyStart] === "'" || text[keyStart] === "`")
+                    keyStart += 1;
+                const { value: fullVal } = extractCookieHeaderSpan(text, keyStart, valStart, "", "");
+                if (isCookieHeaderSafe(fullVal, keyword === "set-cookie"))
+                    placeholder = true;
+            }
+        }
         if (!placeholder && (keyword === "authorization" || keyword === "proxy-authorization")) {
             if (quoted) {
                 const schemeParts = value.match(/^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth)\s+(.+)$/i);

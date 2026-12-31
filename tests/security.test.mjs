@@ -1227,4 +1227,271 @@ export const securityTests = [
         });
         assert.equal(blockedArrSave.saved, false);
     }],
+
+    ["SEC-19: Host UI module/route verification, same-name remote quarantine preservation, purge re-read & write-failure rollback, and multi-cookie scanning", async () => {
+        const model = require(path.join(root, "src/model.js"));
+        const pkg = "com.operit2.skill_distiller";
+
+        // 1. Finding #1: Host module & route segment verification for library UI (all real Operit2 forms accepted, mismatched/non-UI rejected)
+        const validUiCallers = [
+            `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:iso1:0`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:legacy:${pkg}:skill_library:iso1:1`,
+            `toolpkg_compose_dsl:${pkg}:skill_library`,
+            `toolpkg_compose:${pkg}:skill_library`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:toolpkg:${pkg}:ui:skill_library:iso1:2`,
+            `toolpkg_compose_dsl:${pkg}:toolpkg:${pkg}:ui:skill_library:screen:${pkg}:skill_library:iso1:3`,
+            `toolpkg_compose_dsl:${pkg}:toolpkg:${pkg}:ui:skill_library`,
+            `toolpkg_compose_dsl:toolpkg:${pkg}:ui:skill_library`,
+            `toolpkg_compose_dsl:${pkg}:ui:skill_library`,
+            `toolpkg_compose_dsl:${pkg}:screen:${pkg}:skill_library:iso1:4`,
+        ];
+        for (const callerContextKey of validUiCallers) {
+            assert.equal(
+                service.isVerifiedLibraryUi({ callerContextKey, currentRuntime: "main", packageTarget: pkg }),
+                true,
+                `Valid Operit2 library UI callerContextKey MUST be accepted: ${callerContextKey}`
+            );
+        }
+
+        const invalidUiCallers = [
+            "",
+            `toolpkg_main:${pkg}`,
+            `toolpkg_provider:${pkg}:skill_library`,
+            `toolpkg_xml_render:${pkg}:skill_library:iso1`,
+            `toolpkg_compose_dsl:com.other.plugin:skill_library:screen:com.other.plugin:skill_library:1`,
+            `toolpkg_compose_dsl:${pkg}:other_page:screen:${pkg}:other_page:1`,
+            `toolpkg_compose_dsl:${pkg}:other_page:screen:${pkg}:skill_library:1`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:other_page:1`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:legacy:${pkg}:other_page:1`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:toolpkg:${pkg}:ui:other_page:1`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:ui:other_page:1`,
+            `toolpkg_compose_dsl:${pkg}:toolpkg:${pkg}:ui:skill_library:screen:${pkg}:other_page:1`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:`,
+            `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:`,
+        ];
+        for (const callerContextKey of invalidUiCallers) {
+            assert.equal(
+                service.isVerifiedLibraryUi({ callerContextKey, currentRuntime: "main", packageTarget: pkg }),
+                false,
+                `Invalid/non-library callerContextKey MUST be rejected: ${callerContextKey}`
+            );
+        }
+        assert.equal(
+            service.isVerifiedLibraryUi({
+                callerContextKey: `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:1`,
+                packageTarget: "com.other.plugin",
+            }),
+            false,
+            "Mismatched packageTarget MUST be rejected"
+        );
+
+        // 2. Finding #2 & #3: Preserve same-name remote quarantined copy on sync, re-read Space before purge, and fail-closed on write error
+        const persisted = new Map();
+        persisted.set("state", { version: 1, deviceId: "dev-a", ignoreChatIds: [], jobs: [] });
+        persisted.set("library", {
+            version: 3,
+            skills: [
+                {
+                    id: "shared_conflict",
+                    description: "本机较旧安全版本",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 安全步骤\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+                {
+                    id: "clean_a",
+                    description: "共享干净技能 v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+        const remoteBadSkill = {
+            id: "shared_conflict",
+            description: "远端较新隔离版本",
+            content: "## 何时使用\n测试\n## 步骤\n1. Cookie: a=<placeholder>; session_tok=real_remote_cookie_999\n## 验证\n通过",
+            enabled: true,
+            createdAt: 1000,
+            updatedAt: 5000,
+            version: 2,
+        };
+        let spaceFile = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-b",
+            deleted: [],
+            skills: [
+                remoteBadSkill,
+                {
+                    id: "clean_a",
+                    description: "共享干净技能 v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+        let spaceWrites = 0;
+        let failNextSpaceWrite = false;
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "/space", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-a" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+            Files: {
+                exists: async p => ({ exists: p.endsWith("library.json") }),
+                read: async () => ({ content: spaceFile }),
+                write: async (_p, content) => {
+                    if (failNextSpaceWrite)
+                        throw new Error("disk full / space write denied");
+                    spaceWrites += 1;
+                    spaceFile = content;
+                    return { ok: true };
+                },
+            },
+        };
+        service.resetForTests();
+
+        const realUiMeta = {
+            callerContextKey: `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:iso1:0`,
+            currentRuntime: "main",
+            packageTarget: pkg,
+        };
+
+        // Opening the library UI triggers sync: MUST succeed, keep Space's newer quarantined copy untouched (0 writes), and expose remoteBlocked item!
+        const uiList = await service.handleToolRequest({ action: "library_list" }, realUiMeta);
+        assert.equal(uiList.length, 2, "Verified Operit2 UI must read skill library");
+        assert.equal(spaceWrites, 0, "Initial sync MUST NOT overwrite same-name remote quarantined copy");
+        const spaceAfterOpen = JSON.parse(spaceFile);
+        const remoteConflictAfterOpen = spaceAfterOpen.skills.find(s => s.id === "shared_conflict");
+        assert.equal(remoteConflictAfterOpen.updatedAt, 5000, "Shared quarantined copy must stay preserved on open/sync");
+        assert.ok(remoteConflictAfterOpen.content.includes("real_remote_cookie_999"));
+
+        // Local device STILL keeps its clean copy (never overwritten by remote quarantined copy)
+        const localDetail = await service.handleToolRequest({ action: "library_get", id: "shared_conflict" }, realUiMeta);
+        assert.equal(localDetail.updatedAt, 1000);
+        assert.ok(!localDetail.content.includes("real_remote_cookie_999"));
+
+        // Even saving another unrelated skill MUST NOT silently replace the unconfirmed same-name remote quarantined copy!
+        const saveOther = await service.librarySave({
+            name: "unrelated_clean",
+            description: "无关干净技能",
+            content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+        });
+        assert.equal(saveOther.saved, true);
+        const spaceAfterOther = JSON.parse(spaceFile);
+        const remoteConflictAfterOther = spaceAfterOther.skills.find(s => s.id === "shared_conflict");
+        assert.equal(remoteConflictAfterOther.updatedAt, 5000, "Saving another skill must NOT overwrite unconfirmed remote quarantined copy");
+        assert.ok(remoteConflictAfterOther.content.includes("real_remote_cookie_999"));
+
+        const syncSt = await service.handleToolRequest({ action: "sync_status" }, realUiMeta);
+        const pendingRemote = (syncSt.unsafeSkills || []).find(item => item.remoteBlocked === true && item.id === "shared_conflict");
+        assert.ok(pendingRemote && pendingRemote.idHash, "sync_status must surface same-name remote quarantined item");
+
+        // Unconfirmed purge MUST be rejected
+        const unconfirmedPurge = await service.handleToolRequest({ action: "library_purge_remote_unsafe", idHash: pendingRemote.idHash }, realUiMeta);
+        assert.equal(unconfirmedPurge.ok, false);
+
+        // Concurrent Device B adds `peer_added_skill` and updates `clean_a` to v2 in Space before Device A confirms purge
+        const spaceMut = JSON.parse(spaceFile);
+        spaceMut.updatedAt = 9000;
+        spaceMut.skills = spaceMut.skills.map(s => s.id === "clean_a"
+            ? { ...s, description: "共享干净技能 v2（其他设备更新）", version: 2, updatedAt: 9000 }
+            : s);
+        spaceMut.skills.push({
+            id: "peer_added_skill",
+            description: "其他设备并发新增技能",
+            content: "## 何时使用\n并发\n## 步骤\n1. 保留\n## 验证\n通过",
+            enabled: true,
+            createdAt: 9000,
+            updatedAt: 9000,
+            version: 1,
+        });
+        spaceFile = JSON.stringify(spaceMut);
+
+        // Write failure during confirmed purge MUST return ok=false AND roll back pending item (never claim removed!)
+        failNextSpaceWrite = true;
+        const failedPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: pendingRemote.idHash, confirmed: true },
+            realUiMeta
+        );
+        assert.equal(failedPurge.ok, false, "Failed Space write MUST NOT report ok=true");
+        assert.ok(String(failedPurge.error || "").includes("写入共享空间失败"));
+        const syncAfterFail = await service.handleToolRequest({ action: "sync_status" }, realUiMeta);
+        assert.ok(
+            (syncAfterFail.unsafeSkills || []).some(item => item.remoteBlocked === true && item.idHash === pendingRemote.idHash),
+            "Failed purge must roll back and keep remote quarantined item pending"
+        );
+        // Concurrent edits from Device B were already pulled during re-read!
+        assert.ok(JSON.parse(spaceFile).skills.some(s => s.id === "peer_added_skill"));
+
+        // Now write succeeds: confirmed purge MUST preserve Device B's `peer_added_skill` & `clean_a` v2 AND replace quarantined `shared_conflict` with clean local copy!
+        failNextSpaceWrite = false;
+        const okPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: pendingRemote.idHash, confirmed: true },
+            realUiMeta
+        );
+        assert.equal(okPurge.ok, true);
+        assert.equal(okPurge.replacedWithLocal, true);
+        const spaceAfterPurge = JSON.parse(spaceFile);
+        assert.ok(!spaceFile.includes("real_remote_cookie_999"), "Quarantined secret must be removed from Space after confirmed purge");
+        assert.ok(spaceAfterPurge.skills.some(s => s.id === "peer_added_skill"), "Purge must preserve other device's newly added skill");
+        const cleanAAfterPurge = spaceAfterPurge.skills.find(s => s.id === "clean_a");
+        assert.equal(cleanAAfterPurge.version, 2, "Purge must preserve other device's update to clean_a");
+        const replacedShared = spaceAfterPurge.skills.find(s => s.id === "shared_conflict");
+        assert.ok(replacedShared && replacedShared.updatedAt > 5000, "Confirmed cleanup replaces remote quarantined copy with clean local version");
+        assert.equal(replacedShared.description, "本机较旧安全版本");
+
+        // 3. Finding #4: Multi-cookie scanning across ALL pairs (header, curl -H, JSON, array, YAML list, curl --cookie/-b)
+        const unsafeMultiCookies = [
+            "Cookie: a=<placeholder>; xs=real_login_999",
+            "Cookie: session=<你的 cookie>; auth_token=real_tok_222; theme=dark",
+            'curl -H "Cookie: a=<placeholder>; uid=12345; auth=secret_val" https://api.example.com',
+            '{"Cookie": "a=<placeholder>; sid=real_json_cookie_333"}',
+            '{"Cookie": ["a=<你的 cookie>; session_tok=real_arr_secret_2"]}',
+            '{"Set-Cookie": ["sid=<你的 cookie>; extra_auth=real_arr_secret_3; Path=/; HttpOnly"]}',
+            "Cookie:\n  - a=<placeholder>; real_pair=live_yaml_cookie_444",
+            'curl --cookie "a=<placeholder>; xs=real_cli_cookie_555" https://api.example.com',
+            "curl -b 'a=<placeholder>; sid=real_cli_b_666' https://api.example.com",
+            "Set-Cookie: sid=<你的 cookie>; backup_tok=live_set_cookie_777; Path=/; Secure",
+        ];
+        for (const sample of unsafeMultiCookies) {
+            const blockers = lint.scanSecrets(sample);
+            assert.ok(blockers.length > 0, `Multi-cookie secret MUST be blocked: ${sample}`);
+            const saveAttempt = await service.librarySave({
+                name: "multi_cookie_blocked",
+                description: "测试多项 Cookie 拦截",
+                content: `## 何时使用\n测试\n## 步骤\n1. ${sample}\n## 验证\n通过`,
+            });
+            assert.equal(saveAttempt.saved, false, `Saving skill with multi-cookie secret MUST be blocked: ${sample}`);
+        }
+
+        const safePlaceholderCookies = [
+            "Cookie: a=<placeholder>; b=<你的 cookie>",
+            "Set-Cookie: sid=<你的 cookie>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600",
+            'curl -H "Cookie: a=<placeholder>; b=<placeholder>" https://api.example.com',
+            '{"Cookie": ["a=<placeholder>; b=<你的 cookie>"]}',
+            '{"Set-Cookie": ["sid=<你的 cookie>; Path=/; HttpOnly; SameSite=Strict"]}',
+            'curl --cookie "a=<placeholder>; b=<你的 cookie>" https://api.example.com',
+        ];
+        for (const sample of safePlaceholderCookies) {
+            const blockers = lint.scanSecrets(sample);
+            assert.equal(blockers.length, 0, `All-placeholder Cookie should be allowed: ${sample}; got ${blockers}`);
+        }
+    }],
 ];
