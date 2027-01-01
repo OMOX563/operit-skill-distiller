@@ -169,10 +169,9 @@ function looksLikeBase64Credential(value, quoted) {
 }
 // URL embedded credentials: `scheme://user:password@host`.
 const URL_CREDENTIAL_PATTERN = /\b((?:https?|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|smtp|ssh):\/\/[^\/\s:@]*:)([^\/\s@]{3,})(@[^\s\/]+)/gi;
-// CLI flags carrying credentials/cookies: `curl -u user:pass`, `--user "user:pass"`, `--cookie "a=1; b=2"`, `curl -b "a=1"`.
+// CLI flags carrying credentials/cookies: `curl -u user:pass`, `--user "user:pass"`, `--cookie "a=1; b=2"`.
 const CLI_USER_CRED_REDACT = /((?:^|[\s;|&])(?:-u|--user)(?:\s+|=))(?:"([^"\r\n:]*):([^"\r\n]+)"|'([^'\r\n:]*):([^'\r\n]+)'|`([^`\r\n:]*):([^`\r\n]+)`|([^\s"'`:]+):([^\s"'`]+))/gi;
 const CLI_COOKIE_REDACT = /((?:^|[\s;|&])--cookie(?:\s+|=))(?:"([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)'|`([^`\r\n]*)`|([^\s"'`]+))/gi;
-const CLI_CURL_B_COOKIE_REDACT = /(\bcurl\b[^|\r\n;&]*?\s-b(?:\s+|=))(?:"([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)'|`([^`\r\n]*)`|([^\s"'`]+))/gi;
 // Whole-block multiline PEM/PGP private key redaction (matches closed blocks AND unclosed/truncated blocks to EOF).
 const PRIVATE_KEY_BLOCK_REDACT = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi;
 const TOKEN_PATTERNS = [
@@ -548,25 +547,114 @@ function detectTokenQuoteWrapper(rawSlice) {
     return { open: "", close: "", inner: rawSlice, quoted: false };
 }
 /**
- * Linear-time O(n) parser for `curl` commands that extracts EVERY short-option
- * `-b` (including repeated `-b ... -b ...`, bundled `-sLb`, attached `-bsid=...`,
- * `-b"..."`, `-b=...`, and `\` line continuations) as well as `-u` / `--cookie` /
- * `--user` arguments within the same command.
+ * Linear-time O(n) parser for `curl` commands (bare `curl` / `curl.exe` as well as
+ * absolute or relative path invocations like `/usr/bin/curl`, `./curl`, `../bin/curl`,
+ * `~/bin/curl`, `C:\Windows\System32\curl.exe`, and quoted paths) that extracts EVERY
+ * short-option `-b` (including repeated `-b ... -b ...`, bundled `-sLb`, attached
+ * `-bsid=...`, `-b"..."`, `-b=...`, and `\` line continuations) as well as `-u` /
+ * `--cookie` / `--user` arguments within the same command.
  */
 function findCurlOptionArgs(text) {
     const results = [];
-    const curlRe = /\bcurl\b/gi;
+    const curlRe = /curl(?:\.exe)?/gi;
+    const len = text.length;
     let m = curlRe.exec(text);
     while (m) {
-        const prev = m.index > 0 ? text[m.index - 1] : "";
-        if (prev === "/" || prev === "." || prev === "-" || prev === "_") {
+        const matchStart = m.index;
+        const matchEnd = matchStart + m[0].length;
+        const prev = matchStart > 0 ? text[matchStart - 1] : "";
+        // Reject embedded identifiers like `libcurl`, `my-curl`, `my_curl`, `foo.curl`.
+        if (prev && /[A-Za-z0-9_.-]/.test(prev)) {
             m = curlRe.exec(text);
             continue;
         }
-        const stopAtBacktick = prev === "`";
+        // Check if the binary itself is individually wrapped in quotes (e.g. `"/usr/bin/curl"`,
+        // `"C:\Program Files\curl\bin\curl.exe"`, or JSON-escaped `\"/usr/bin/curl\"`).
+        let binCloseQuote = "";
+        let binCloseEscaped = false;
+        let afterBinPos = matchEnd;
+        if (matchEnd + 1 < len && text[matchEnd] === "\\" && (text[matchEnd + 1] === '"' || text[matchEnd + 1] === "'")) {
+            binCloseQuote = text[matchEnd + 1];
+            binCloseEscaped = true;
+            afterBinPos = matchEnd + 2;
+        }
+        else if (matchEnd < len && (text[matchEnd] === '"' || text[matchEnd] === "'")) {
+            binCloseQuote = text[matchEnd];
+            afterBinPos = matchEnd + 1;
+        }
+        let cmdStart = matchStart;
+        let binWasQuoted = false;
+        if (binCloseQuote) {
+            let qPos = matchStart - 1;
+            let foundOpen = -1;
+            while (qPos >= 0 && text[qPos] !== "\n" && text[qPos] !== "\r") {
+                if (text[qPos] === binCloseQuote) {
+                    const bs = countPrecedingBackslashes(text, qPos);
+                    if (binCloseEscaped ? (bs % 2 === 1) : (bs % 2 === 0)) {
+                        foundOpen = binCloseEscaped ? qPos - 1 : qPos;
+                        break;
+                    }
+                }
+                qPos -= 1;
+            }
+            if (foundOpen >= 0) {
+                cmdStart = foundOpen;
+                binWasQuoted = true;
+            }
+            else {
+                binCloseQuote = "";
+                binCloseEscaped = false;
+                afterBinPos = matchEnd;
+            }
+        }
+        if (!binWasQuoted) {
+            if (prev === "/" || prev === "\\") {
+                let p = matchStart - 1;
+                while (p > 0) {
+                    const c = text[p - 1];
+                    if (c === " " && p >= 2 && text[p - 2] === "\\") {
+                        p -= 2;
+                        continue;
+                    }
+                    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "|" || c === "&"
+                        || c === "(" || c === ")" || c === "`" || c === '"' || c === "'" || c === "<" || c === ">"
+                        || c === "," || c === "=") {
+                        break;
+                    }
+                    p -= 1;
+                }
+                cmdStart = p;
+            }
+            else {
+                cmdStart = matchStart;
+            }
+        }
+        // Require a command-token boundary immediately after `curl` / `curl.exe` (and optional closing quote).
+        // Skips directory segments like `/opt/curl/bin/foo` or `curl-config`.
+        if (afterBinPos < len) {
+            const nextCh = text[afterBinPos];
+            const isLineCont = nextCh === "\\" && (text[afterBinPos + 1] === "\n" || (text[afterBinPos + 1] === "\r" && text[afterBinPos + 2] === "\n"));
+            if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && !isLineCont) {
+                m = curlRe.exec(text);
+                continue;
+            }
+        }
+        const rawCmdToken = text.slice(cmdStart, afterBinPos);
+        if (rawCmdToken.includes("://")) {
+            m = curlRe.exec(text);
+            continue;
+        }
+        const beforeCmd = cmdStart > 0 ? text[cmdStart - 1] : "";
+        if (beforeCmd && /[A-Za-z0-9_.-]/.test(beforeCmd)) {
+            m = curlRe.exec(text);
+            continue;
+        }
+        const stopAtBacktick = beforeCmd === "`";
+        const stopAtOuterQuote = (beforeCmd === '"' || beforeCmd === "'") && (!binWasQuoted || binCloseEscaped || beforeCmd !== binCloseQuote)
+            ? beforeCmd
+            : "";
         const tokens = [];
-        let pos = m.index + m[0].length;
-        const len = text.length;
+        let pos = afterBinPos;
         while (pos < len) {
             // Skip spaces/tabs and shell line continuations (`\` + newline).
             while (pos < len) {
@@ -584,12 +672,16 @@ function findCurlOptionArgs(text) {
             if (pos >= len)
                 break;
             const c0 = text[pos];
-            if (c0 === "\n" || c0 === "\r" || c0 === ";" || c0 === "|" || c0 === "&" || c0 === ")" || (stopAtBacktick && c0 === "`"))
+            if (c0 === "\n" || c0 === "\r" || c0 === ";" || c0 === "|" || c0 === "&" || c0 === ")"
+                || (stopAtBacktick && c0 === "`")
+                || (stopAtOuterQuote && c0 === stopAtOuterQuote))
                 break;
             const tokStart = pos;
             while (pos < len) {
                 const ch = text[pos];
-                if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&" || ch === ")" || (stopAtBacktick && ch === "`"))
+                if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&" || ch === ")"
+                    || (stopAtBacktick && ch === "`")
+                    || (stopAtOuterQuote && ch === stopAtOuterQuote))
                     break;
                 if (ch === "\\" && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
                     const q = text[pos + 1];
@@ -699,7 +791,7 @@ function findCurlOptionArgs(text) {
                 }
             }
         }
-        curlRe.lastIndex = Math.max(pos, m.index + m[0].length);
+        curlRe.lastIndex = Math.max(pos, afterBinPos);
         m = curlRe.exec(text);
     }
     return results;

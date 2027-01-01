@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "toolpkg_id": "com.operit2.skill_distiller",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "api_version": "2.0.1",
   "author": "wadf3",
   "main": "dist/main.js",

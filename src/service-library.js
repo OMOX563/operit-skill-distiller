@@ -360,7 +360,9 @@ function prepareText(input, maxContentChars) {
 }
 function nextSkillTimestamp(skill, now = Date.now()) {
     const prev = typeof skill?.updatedAt === "number" && Number.isFinite(skill.updatedAt) ? skill.updatedAt : 0;
-    return Math.max(now, prev + 1);
+    const tomb = typeof skill?.id === "string" ? (0, model_js_1.lookupTombstone)(runtime_js_1.ctx.spaceTombstones, skill.id, { scope: "remote" }) : undefined;
+    const tombFloor = typeof tomb === "number" && Number.isFinite(tomb) ? tomb + 1 : 0;
+    return Math.max(now, prev + 1, tombFloor);
 }
 function isSnapshotSafe(description, content) {
     const text = `${typeof description === "string" ? description : ""}\n${typeof content === "string" ? content : ""}`;
@@ -563,8 +565,7 @@ function librarySave(input) {
             history: [],
         };
         current.skills.push(created);
-        runtime_js_1.ctx.spaceTombstones.delete(nameRaw);
-        runtime_js_1.ctx.spaceTombstones.delete((0, model_js_1.tombstoneHashFor)(nameRaw));
+        (0, model_js_1.clearTombstone)(runtime_js_1.ctx.spaceTombstones, nameRaw, "all");
         const outcome = { id: created.id, action: "created", version: 1, description: created.description };
         await recordSkillOutcome(originChatId, outcome);
         await (0, store_js_1.persistLibraryIfChanged)();
@@ -890,13 +891,21 @@ function libraryDelete(idInput) {
             return { ok: false, error: "技能不存在" };
         }
         const wasOverflowPaused = runtime_js_1.ctx.spaceOverflowPaused === true;
+        const spaceReadFailed = runtime_js_1.ctx.spaceReadFailed === true;
         const removedSkill = current.skills[index];
         const useHashedTombstone = (0, lint_js_1.isSensitiveSkillId)(id) || (0, lint_js_1.inspectSkillSafety)(removedSkill).unsafe;
         const remoteEntry = runtime_js_1.ctx.remoteUnsafeSkills.get(id);
         current.skills.splice(index, 1);
         const now = Date.now();
         let preservedRemoteUnsafe = false;
-        if (remoteEntry) {
+        let localOnlyDelete = false;
+        if (spaceReadFailed) {
+            // Shared Space could not be read: we cannot tell whether a same-name shared copy
+            // (including a quarantined shared copy) exists. Delete ONLY the local copy without
+            // recording any tombstone; any shared copy must be confirmed separately once sync recovers.
+            localOnlyDelete = true;
+        }
+        else if (remoteEntry) {
             // Preserve the unconfirmed same-name remote quarantined copy in Space:
             // deleting the local copy MUST NOT delete or tombstone the shared copy until
             // the user separately confirms removing the shared copy.
@@ -907,13 +916,16 @@ function libraryDelete(idInput) {
             if (useHashedTombstone) {
                 // Sync deletion using a non-reversible SHA-256 hash so sensitive skill names never leave the device.
                 runtime_js_1.ctx.spaceTombstones.delete(id);
-                runtime_js_1.ctx.spaceTombstones.set((0, model_js_1.tombstoneHashFor)(id), tombAt);
+                (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, (0, model_js_1.tombstoneHashFor)(id), tombAt, "all");
             }
             else {
-                runtime_js_1.ctx.spaceTombstones.set(id, tombAt);
+                (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, id, tombAt, "all");
             }
         }
-        if (wasOverflowPaused) {
+        if (localOnlyDelete) {
+            await (0, store_js_1.persistLibraryLocalOnly)();
+        }
+        else if (wasOverflowPaused) {
             await (0, store_js_1.persistLibraryLocalOnly)();
             await (0, sync_js_1.runSpaceSync)();
         }
@@ -923,11 +935,18 @@ function libraryDelete(idInput) {
         const displayId = (0, lint_js_1.safeSkillLabel)(id);
         (0, logger_js_1.logInfo)("library", "deleted", {
             id: displayId,
-            hashed: (!preservedRemoteUnsafe && useHashedTombstone) || undefined,
+            hashed: (!localOnlyDelete && !preservedRemoteUnsafe && useHashedTombstone) || undefined,
             preservedRemoteUnsafe: preservedRemoteUnsafe || undefined,
+            localOnlyDelete: localOnlyDelete || undefined,
             remaining: current.skills.length,
         });
-        return { ok: true, id: displayId, displayId, ...(preservedRemoteUnsafe ? { preservedRemoteUnsafe: true } : {}) };
+        return {
+            ok: true,
+            id: displayId,
+            displayId,
+            ...(preservedRemoteUnsafe ? { preservedRemoteUnsafe: true } : {}),
+            ...(localOnlyDelete ? { localOnlyDelete: true, spaceReadFailed: true } : {}),
+        };
     });
 }
 function librarySearch(options) {

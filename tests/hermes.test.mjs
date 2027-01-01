@@ -1404,4 +1404,56 @@ export const hermesTests = [
             assert.equal(res.saved, false, `Invalid YAML 1.2 MUST be rejected:\n${md}`);
         }
     }],
+
+    ["HERMES-14: YAML 1.2 standalone indented Chinese alias lines (nested mapping, root description, sequence item, with comments) & strict rejection of invalid indented aliases", async () => {
+        createMockHost(null, null);
+
+        // 1. Valid SKILL.md with standalone indented Chinese alias lines in nested metadata, root description, and sequence item
+        const mdIndentedChineseAliases = [
+            "---",
+            "name: zh_indented_alias_skill",
+            "预设说明: &中文技能说明 用于处理多端同步配置与异常排查的标准流程",
+            "description:",
+            "  *中文技能说明",
+            "元数据:",
+            "  默认维护者: &默认作者 李四",
+            "  审核人:",
+            "    *默认作者",
+            "  复核人:",
+            "    *默认作者 # 行尾注释同样合法",
+            "  版本标记:",
+            "    !!str 1.2",
+            "  扩展说明:",
+            "    |-",
+            "      独立缩进块标量",
+            "tags:",
+            "  - &默认标签 中文别名",
+            "  -",
+            "    *默认标签",
+            "---",
+            "## 何时使用",
+            "导入含独立缩进行中文别名的标准 SKILL.md",
+            "## 步骤",
+            "1. 解析独立缩进行别名",
+            "## 验证",
+            "成功导入且字段值正确解析",
+        ].join("\n");
+        const rOk = await service.libraryImportSkillMd({ markdown: mdIndentedChineseAliases });
+        assert.equal(rOk.saved, true, `Valid SKILL.md with standalone indented Chinese alias MUST import, got: ${rOk.error}`);
+        const imported = await service.libraryGet("zh_indented_alias_skill");
+        assert.equal(imported.description, "用于处理多端同步配置与异常排查的标准流程");
+        assert.deepEqual(imported.tags, ["中文别名"]);
+
+        // 2. Invalid indented aliases MUST still fail closed (undefined alias, non-string description alias, unexpected extra indented line)
+        const badIndentedAliasCases = [
+            "---\nname: bad_indented_undef\ndescription:\n  *未定义中文别名\n---\n## 步骤\n1. x",
+            "---\nname: bad_indented_num\n数字值: &数字锚点 12345\ndescription:\n  *数字锚点\n---\n## 步骤\n1. x",
+            "---\nname: bad_indented_bool\n开关: &布尔锚点 true\ndescription:\n  *布尔锚点\n---\n## 步骤\n1. x",
+            "---\nname: bad_indented_extra\n作者: &默认作者 张三\ndescription: 合法描述\n审核人:\n  *默认作者\n  意外多出一行\n---\n## 步骤\n1. x",
+        ];
+        for (const md of badIndentedAliasCases) {
+            const res = await service.libraryImportSkillMd({ markdown: md });
+            assert.equal(res.saved, false, `Invalid indented alias MUST be rejected:\n${md}`);
+        }
+    }],
 ];

@@ -31,6 +31,9 @@ const ctx = {
     probedDeviceId: "",
     chatReadSkills: new Map(),
     spaceTombstones: new Map(),
+    spaceObjectDb: null,
+    spaceObjectDbPath: "",
+    lastSpaceVersion: null,
     lastSpacePushedSig: null,
     lastSpaceRawSnapshot: null,
     lastSpaceSyncAt: 0,
@@ -167,6 +170,9 @@ function resetRuntime() {
     ctx.promptKeywords.clear();
     ctx.chatReadSkills.clear();
     ctx.spaceTombstones = new Map();
+    ctx.spaceObjectDb = null;
+    ctx.spaceObjectDbPath = "";
+    ctx.lastSpaceVersion = null;
     ctx.lastSpacePushedSig = null;
     ctx.lastSpaceRawSnapshot = null;
     ctx.lastSpaceSyncAt = 0;

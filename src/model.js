@@ -48,6 +48,10 @@ exports.parseSkillMarkdown = parseSkillMarkdown;
 exports.sha256Hex = sha256Hex;
 exports.tombstoneHashFor = tombstoneHashFor;
 exports.isTombstoneHash = isTombstoneHash;
+exports.normalizeTombstoneMapValue = normalizeTombstoneMapValue;
+exports.setTombstone = setTombstone;
+exports.clearTombstone = clearTombstone;
+exports.serializeTombstoneEntries = serializeTombstoneEntries;
 exports.lookupTombstone = lookupTombstone;
 exports.stripSkillUsage = stripSkillUsage;
 exports.buildSpaceDocument = buildSpaceDocument;
@@ -342,19 +346,22 @@ function normalizeState(value) {
             const at = typeof item.at === "number" && Number.isFinite(item.at) ? Math.max(0, item.at) : 0;
             if (at <= 0)
                 continue;
+            const scope = item.scope === "remote" ? "remote" : "all";
             const idHash = typeof item.idHash === "string" ? item.idHash.trim() : "";
             const id = typeof item.id === "string" ? item.id.trim() : "";
             if (isTombstoneHash(idHash)) {
-                if (seen.has(idHash))
+                const dedupKey = `${idHash}|${scope}`;
+                if (seen.has(dedupKey))
                     continue;
-                seen.add(idHash);
-                list.push({ idHash, at });
+                seen.add(dedupKey);
+                list.push(scope === "remote" ? { idHash, at, scope: "remote" } : { idHash, at });
             }
             else if (isValidSkillId(id)) {
-                if (seen.has(id))
+                const dedupKey = `${id}|${scope}`;
+                if (seen.has(dedupKey))
                     continue;
-                seen.add(id);
-                list.push({ id, at });
+                seen.add(dedupKey);
+                list.push(scope === "remote" ? { id, at, scope: "remote" } : { id, at });
             }
             if (list.length >= exports.MAX_SPACE_TOMBSTONES)
                 break;
@@ -1728,6 +1735,8 @@ function parseYamlFrontmatter(headerText) {
         return null;
     };
     const parseValueFromRest = (restRaw, startIdx, parentIndent, fieldLabel, depth) => {
+        if (depth > 16)
+            return { error: `frontmatter 嵌套层级过深（字段 ${fieldLabel}）` };
         const props = extractYamlNodeProperties(restRaw);
         if (props.error)
             return { error: `${props.error}（字段 ${fieldLabel}）` };
@@ -1886,9 +1895,17 @@ function parseYamlFrontmatter(headerText) {
                     return map;
                 return wrapResult({ value: map.value, nextIdx: map.nextIdx }, false);
             }
-            // Indented quoted scalar or flow collection on next line?
-            if (look.info.content.startsWith('"') || look.info.content.startsWith("'") || look.info.content.startsWith("[") || look.info.content.startsWith("{")) {
-                return wrapResult(parseValueFromRest(look.info.content, look.idx, parentIndent, fieldLabel, depth), false);
+            // Indented alias, anchor/tag, block scalar, quoted scalar, or flow collection on next line?
+            if (look.info.content.startsWith("*")
+                || look.info.content.startsWith("&")
+                || look.info.content.startsWith("!")
+                || look.info.content.startsWith("|")
+                || look.info.content.startsWith(">")
+                || look.info.content.startsWith('"')
+                || look.info.content.startsWith("'")
+                || look.info.content.startsWith("[")
+                || look.info.content.startsWith("{")) {
+                return wrapResult(parseValueFromRest(look.info.content, look.idx, parentIndent, fieldLabel, depth + 1), false);
             }
             // Indented multiline plain scalar under empty key line (e.g. `description: # comment\n  line 1\n  line 2`).
             const firstPlain = stripYamlLineComment(look.info.content);
@@ -2281,16 +2298,80 @@ function tombstoneEntryKey(item) {
         return item.id;
     return "";
 }
-function lookupTombstone(tombstones, skillId) {
+function normalizeTombstoneMapValue(raw) {
+    if (typeof raw === "number") {
+        return Number.isFinite(raw) && raw > 0 ? { allAt: raw, remoteAt: 0 } : { allAt: 0, remoteAt: 0 };
+    }
+    if (raw && typeof raw === "object") {
+        if (typeof raw.allAt === "number" || typeof raw.remoteAt === "number") {
+            return {
+                allAt: typeof raw.allAt === "number" && Number.isFinite(raw.allAt) && raw.allAt > 0 ? raw.allAt : 0,
+                remoteAt: typeof raw.remoteAt === "number" && Number.isFinite(raw.remoteAt) && raw.remoteAt > 0 ? raw.remoteAt : 0,
+            };
+        }
+        if (typeof raw.at === "number" && Number.isFinite(raw.at) && raw.at > 0) {
+            return raw.scope === "remote" ? { allAt: 0, remoteAt: raw.at } : { allAt: raw.at, remoteAt: 0 };
+        }
+    }
+    return { allAt: 0, remoteAt: 0 };
+}
+function encodeTombstoneMapValue(allAt, remoteAt) {
+    const cleanAll = Number.isFinite(allAt) && allAt > 0 ? allAt : 0;
+    const cleanRemote = Number.isFinite(remoteAt) && remoteAt > 0 ? remoteAt : 0;
+    if (cleanAll <= 0 && cleanRemote <= 0)
+        return undefined;
+    if (cleanAll >= cleanRemote)
+        return cleanAll;
+    if (cleanAll > 0)
+        return { allAt: cleanAll, remoteAt: cleanRemote };
+    return { at: cleanRemote, scope: "remote" };
+}
+function setTombstone(tombstones, key, at, scope = "all") {
+    if (!tombstones || typeof key !== "string" || !Number.isFinite(at) || at <= 0)
+        return;
+    if (!isTombstoneHash(key) && !isValidSkillId(key))
+        return;
+    const cur = normalizeTombstoneMapValue(tombstones.get(key));
+    const nextAll = scope === "remote" ? cur.allAt : Math.max(cur.allAt, at);
+    const nextRemote = scope === "remote" ? Math.max(cur.remoteAt, at) : cur.remoteAt;
+    const encoded = encodeTombstoneMapValue(nextAll, nextRemote);
+    if (encoded === undefined)
+        tombstones.delete(key);
+    else
+        tombstones.set(key, encoded);
+}
+function clearTombstone(tombstones, skillId, scope = "all") {
+    if (!tombstones || typeof skillId !== "string" || !skillId)
+        return;
+    const keys = isTombstoneHash(skillId) ? [skillId] : [skillId, tombstoneHashFor(skillId)];
+    for (const key of keys) {
+        if (!tombstones.has(key))
+            continue;
+        if (scope === "all") {
+            tombstones.delete(key);
+            continue;
+        }
+        const cur = normalizeTombstoneMapValue(tombstones.get(key));
+        const nextAll = scope === "local" ? 0 : cur.allAt;
+        const nextRemote = scope === "remote" ? 0 : cur.remoteAt;
+        const encoded = encodeTombstoneMapValue(nextAll, nextRemote);
+        if (encoded === undefined)
+            tombstones.delete(key);
+        else
+            tombstones.set(key, encoded);
+    }
+}
+function lookupTombstone(tombstones, skillId, options = {}) {
     if (!tombstones || typeof skillId !== "string" || !skillId)
         return undefined;
-    const direct = tombstones.get(skillId);
-    const hashed = tombstones.get(tombstoneHashFor(skillId));
-    if (direct === undefined)
-        return hashed;
-    if (hashed === undefined)
-        return direct;
-    return Math.max(direct, hashed);
+    const direct = normalizeTombstoneMapValue(tombstones.get(skillId));
+    const hashed = isTombstoneHash(skillId) ? { allAt: 0, remoteAt: 0 } : normalizeTombstoneMapValue(tombstones.get(tombstoneHashFor(skillId)));
+    const maxAll = Math.max(direct.allAt, hashed.allAt);
+    const maxRemote = Math.max(direct.remoteAt, hashed.remoteAt);
+    if (options && options.scope === "local")
+        return maxAll > 0 ? maxAll : undefined;
+    const best = Math.max(maxAll, maxRemote);
+    return best > 0 ? best : undefined;
 }
 /* ------------------------------------------------------------------------- */
 /* Cross-device library sync via the shared Space plugin data dir             */
@@ -2305,22 +2386,48 @@ function stripSkillUsage(skill) {
     return clone;
 }
 function sortTombstones(deleted) {
-    return deleted.slice().sort((left, right) => right.at - left.at || tombstoneEntryKey(left).localeCompare(tombstoneEntryKey(right)));
+    return deleted.slice().sort((left, right) => right.at - left.at
+        || tombstoneEntryKey(left).localeCompare(tombstoneEntryKey(right))
+        || (left.scope === "remote" ? 1 : 0) - (right.scope === "remote" ? 1 : 0));
+}
+function serializeTombstoneEntries(tombstones, minAt = 0) {
+    if (!tombstones)
+        return [];
+    const entries = [];
+    for (const [key, raw] of tombstones.entries()) {
+        if (!isTombstoneHash(key) && !isValidSkillId(key))
+            continue;
+        const { allAt, remoteAt } = normalizeTombstoneMapValue(raw);
+        if (allAt >= minAt && allAt > 0) {
+            entries.push(isTombstoneHash(key) ? { idHash: key, at: allAt } : { id: key, at: allAt });
+        }
+        if (remoteAt >= minAt && remoteAt > allAt) {
+            entries.push(isTombstoneHash(key) ? { idHash: key, at: remoteAt, scope: "remote" } : { id: key, at: remoteAt, scope: "remote" });
+        }
+    }
+    return sortTombstones(entries).slice(0, exports.MAX_SPACE_TOMBSTONES);
 }
 /** Builds the canonical space document for the current library + tombstones. */
 function buildSpaceDocument(library, tombstones, deviceId, now) {
     const cutoff = now - exports.SPACE_TOMBSTONE_TTL_MS;
-    const deleted = sortTombstones(Array.from(tombstones.entries())
-        .filter(([key, at]) => Number.isFinite(at) && at >= cutoff && (isTombstoneHash(key) || isValidSkillId(key)))
-        .map(([key, at]) => (isTombstoneHash(key) ? { idHash: key, at } : { id: key, at }))).slice(0, exports.MAX_SPACE_TOMBSTONES);
-    const skills = library.skills.slice().sort((left, right) => left.id.localeCompare(right.id)).map(stripSkillUsage);
+    const deleted = serializeTombstoneEntries(tombstones, cutoff);
+    const skills = library.skills
+        .filter(skill => {
+            const remoteTomb = lookupTombstone(tombstones, skill.id, { scope: "remote" });
+            return !(remoteTomb !== undefined && remoteTomb >= skill.updatedAt);
+        })
+        .sort((left, right) => left.id.localeCompare(right.id))
+        .map(stripSkillUsage);
     return { version: exports.LIBRARY_SPACE_VERSION, updatedAt: now, deviceId: sanitizeTitle(deviceId).replace(/\s+/g, "_") || "device", deleted, skills };
 }
 /** Content signature used to decide whether the space file needs rewriting. */
 function spaceDocumentSignature(doc, minTombstoneAt = 0) {
     const deleted = sortTombstones(doc.deleted)
         .filter(item => item.at >= minTombstoneAt)
-        .map(item => (isTombstoneHash(item.idHash) ? { idHash: item.idHash, at: item.at } : { id: item.id, at: item.at }));
+        .map(item => {
+            const base = isTombstoneHash(item.idHash) ? { idHash: item.idHash, at: item.at } : { id: item.id, at: item.at };
+            return item.scope === "remote" ? { ...base, scope: "remote" } : base;
+        });
     const skills = doc.skills
         .slice()
         .sort((left, right) => left.id.localeCompare(right.id))
@@ -2358,11 +2465,12 @@ function normalizeSpaceDocument(value, options = {}) {
         if (typeof record.at !== "number" || !Number.isFinite(record.at))
             continue;
         const at = Math.max(0, record.at);
+        const scope = record.scope === "remote" ? "remote" : undefined;
         if (isTombstoneHash(record.idHash)) {
-            deleted.push({ idHash: record.idHash, at });
+            deleted.push(scope ? { idHash: record.idHash, at, scope } : { idHash: record.idHash, at });
         }
         else if (isValidSkillId(record.id)) {
-            deleted.push({ id: record.id, at });
+            deleted.push(scope ? { id: record.id, at, scope } : { id: record.id, at });
         }
     }
     const skills = library.skills.map(stripSkillUsage);
@@ -2406,26 +2514,33 @@ function findUnexpectedDeletes(knownIds, nextIds, tombstones) {
 /**
  * Merges the device-local library with the shared space document:
  * - per skill, the copy with the newer updatedAt/version wins (tie: larger JSON);
- * - tombstones (plain or hashed) newer than or equal to a skill's updatedAt delete it;
+ * - global tombstones (plain or hashed) newer than or equal to a skill's updatedAt delete it;
+ * - shared-only removal records (`scope: "remote"`) apply strictly to shared copies and
+ *   NEVER delete unconfirmed local copies during merge;
  * - usage stats always stay from the local copy (never synced).
  */
-function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
+function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones, options = {}) {
     const localJson = JSON.stringify(local);
+    const localUnsafeIds = options && options.localUnsafeIds instanceof Set ? options.localUnsafeIds : null;
     const tombstones = new Map();
     if (remote) {
         for (const item of remote.deleted) {
             const key = tombstoneEntryKey(item);
             if (key)
-                tombstones.set(key, Math.max(item.at, tombstones.get(key) ?? 0));
+                setTombstone(tombstones, key, item.at, item.scope === "remote" ? "remote" : "all");
         }
     }
     // Local tombstones not yet accepted by the shared file (offline delete / failed push)
     // must survive the merge, otherwise the remote copy would resurrect the deleted skill.
     if (pendingTombstones) {
-        for (const [key, at] of pendingTombstones) {
-            if (!Number.isFinite(at) || (!isTombstoneHash(key) && !isValidSkillId(key)))
+        for (const [key, raw] of pendingTombstones) {
+            if (!isTombstoneHash(key) && !isValidSkillId(key))
                 continue;
-            tombstones.set(key, Math.max(at, tombstones.get(key) ?? 0));
+            const { allAt, remoteAt } = normalizeTombstoneMapValue(raw);
+            if (allAt > 0)
+                setTombstone(tombstones, key, allAt, "all");
+            if (remoteAt > 0)
+                setTombstone(tombstones, key, remoteAt, "remote");
         }
     }
     const localSkills = new Map(local.skills.map(skill => [skill.id, skill]));
@@ -2440,26 +2555,38 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
     for (const id of ids) {
         const localSkill = localSkills.get(id);
         const remoteSkill = remoteSkills.get(id);
-        const localSpace = localSkill ? stripSkillUsage(localSkill) : null;
+        const localTomb = lookupTombstone(tombstones, id, { scope: "local" });
+        const remoteTomb = lookupTombstone(tombstones, id, { scope: "remote" });
+        const effectiveRemote = remoteSkill && !(remoteTomb !== undefined && remoteTomb >= remoteSkill.updatedAt)
+            ? remoteSkill
+            : null;
+        // Shared-only removal records (`scope: "remote"`) are checked ONLY against shared copies;
+        // unconfirmed local copies are preserved unless covered by a global tombstone.
+        const effectiveLocal = localSkill && !(localTomb !== undefined && localTomb >= localSkill.updatedAt)
+            ? localSkill
+            : null;
+        if (!effectiveLocal && !effectiveRemote) {
+            if (localSkill)
+                removed.push(id);
+            continue;
+        }
+        const localSpace = effectiveLocal ? stripSkillUsage(effectiveLocal) : null;
         let chosen;
-        if (localSpace && remoteSkill) {
-            chosen = compareSpaceSkill(localSpace, remoteSkill) > 0 ? localSpace : remoteSkill;
+        if (localSpace && effectiveRemote) {
+            chosen = compareSpaceSkill(localSpace, effectiveRemote) > 0 ? localSpace : effectiveRemote;
         }
         else if (localSpace) {
             chosen = localSpace;
         }
         else {
-            chosen = remoteSkill;
+            chosen = effectiveRemote;
         }
-        const tombstone = lookupTombstone(tombstones, id);
-        if (tombstone !== undefined && tombstone >= chosen.updatedAt) {
-            if (localSkill)
-                removed.push(id);
-            continue;
-        }
-        if (tombstone !== undefined && chosen.updatedAt > tombstone) {
-            tombstones.delete(id);
-            tombstones.delete(tombstoneHashFor(id));
+        const isLocalUnsafe = Boolean(localUnsafeIds && localUnsafeIds.has(id) && !effectiveRemote);
+        if (!isLocalUnsafe) {
+            if (localTomb !== undefined && chosen.updatedAt > localTomb)
+                clearTombstone(tombstones, id, "local");
+            if (remoteTomb !== undefined && chosen.updatedAt > remoteTomb)
+                clearTombstone(tombstones, id, "remote");
         }
         if (!localSkill)
             pulled.push(id);
@@ -2491,9 +2618,15 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
     }
     // Prune expired tombstones so in-memory/local sets never re-inject aged entries.
     const cutoff = now - exports.SPACE_TOMBSTONE_TTL_MS;
-    for (const [id, at] of Array.from(tombstones.entries())) {
-        if (!Number.isFinite(at) || at < cutoff)
+    for (const [id, raw] of Array.from(tombstones.entries())) {
+        const { allAt, remoteAt } = normalizeTombstoneMapValue(raw);
+        const keptAll = allAt >= cutoff ? allAt : 0;
+        const keptRemote = remoteAt >= cutoff ? remoteAt : 0;
+        const encoded = encodeTombstoneMapValue(keptAll, keptRemote);
+        if (encoded === undefined)
             tombstones.delete(id);
+        else
+            tombstones.set(id, encoded);
     }
     // Over-limit safety: NEVER silently drop older skills when multi-device union exceeds 40.
     // Keep the exact set of existing local skill IDs (zero skills dropped, zero remote-only
@@ -2528,8 +2661,11 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones) {
     const capped = next.slice().sort((left, right) => left.id.localeCompare(right.id));
     const mergedLibrary = { version: exports.LIBRARY_VERSION, skills: capped };
     pruneHistoryBudget(mergedLibrary);
-    const nextDoc = buildSpaceDocument(mergedLibrary, tombstones, deviceId, now);
-    const emptyRemote = !remote && capped.length === 0 && nextDoc.deleted.length === 0;
+    const spaceCandidateLibrary = localUnsafeIds
+        ? { version: exports.LIBRARY_VERSION, skills: capped.filter(skill => !localUnsafeIds.has(skill.id)) }
+        : mergedLibrary;
+    const nextDoc = buildSpaceDocument(spaceCandidateLibrary, tombstones, deviceId, now);
+    const emptyRemote = !remote && spaceCandidateLibrary.skills.length === 0 && nextDoc.deleted.length === 0;
     // Ignore expired remote tombstones when checking spaceOutdated so clock skew near the
     // 30-day TTL boundary can never trigger a ping-pong rewrite loop between devices.
     const spaceOutdated = !emptyRemote && (!remote || spaceDocumentSignature(nextDoc, cutoff) !== spaceDocumentSignature(remote, cutoff));

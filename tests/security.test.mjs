@@ -739,6 +739,12 @@ export const securityTests = [
                     spaceFile = content;
                     return { ok: true };
                 },
+                edit: async (_p, oldContent, newContent) => {
+                    if (spaceFile !== oldContent)
+                        return { operation: { successful: false, details: "conflict: content mismatch" } };
+                    spaceFile = newContent;
+                    return { operation: { successful: true, details: "ok" } };
+                },
             },
             SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
             System: {
@@ -830,7 +836,7 @@ export const securityTests = [
         assert.equal(delRes.preservedRemoteUnsafe, true, "Deleting local skill MUST preserve unconfirmed same-name remote copy");
         assert.ok(spaceFile.includes("ghp_1234567890123456789012"), "Unconfirmed remote copy must remain in Space until separately confirmed");
 
-        // 4c. Separately confirm purging the remote copy -> hashed tombstone synced, NO raw name in Space or state!
+        // 4c. Separately confirm purging the remote copy -> shared-only (`scope: "remote"`) hashed tombstone synced, NO raw name in Space or state!
         const expectedHash = model.tombstoneHashFor("ghp_1234567890123456789012");
         const purgeRes = await service.libraryPurgeRemoteUnsafe(expectedHash);
         assert.equal(purgeRes.ok, true);
@@ -839,12 +845,13 @@ export const securityTests = [
         assert.ok(!spaceFile.includes("ghp_1234567890123456789012"), "Purged sensitive skill ID must NEVER appear in Space JSON");
         assert.ok(!JSON.stringify(persistedOldDev.get("state")).includes("ghp_1234567890123456789012"), "Purged sensitive skill ID must NEVER appear in pendingTombstones");
         const spaceAfterDel = JSON.parse(spaceFile);
-        assert.ok(spaceAfterDel.deleted.some(d => d.idHash === expectedHash && !d.id));
+        assert.ok(spaceAfterDel.deleted.some(d => d.idHash === expectedHash && !d.id && d.scope === "remote"), "Shared purge record must be scoped to remote copy");
 
         // Unconfirmed remote-only unsafe skill `remote_bad_array` is preserved in Space until user confirms purging it
         assert.ok(spaceAfterDel.skills.some(s => s.id === "remote_bad_array"), "Unconfirmed remote-only unsafe skill must remain preserved in Space");
 
-        // Another device holding the same old skill syncs (filtering quarantined remote skills before merge, like runSpaceSync) -> hashed tombstone deletes ghp_... there too!
+        // Another device holding an UNCONFIRMED local copy of `ghp_...` syncs -> shared-only (`scope: "remote"`)
+        // removal record MUST preserve that unconfirmed local copy during merge (and NOT re-upload it to Space)!
         const peerRemote = model.normalizeSpaceDocument(spaceAfterDel);
         peerRemote.skills = peerRemote.skills.filter(s => !lint.inspectSkillSafety(s).unsafe);
         const mergeOnPeer = model.mergeSpaceLibrary(
@@ -854,8 +861,24 @@ export const securityTests = [
             Date.now(),
             new Map()
         );
-        assert.deepEqual(mergeOnPeer.library.skills.map(s => s.id), ["clean_remote"], "Hashed tombstone must delete the sensitive skill on peer devices");
-        assert.deepEqual(mergeOnPeer.removed, ["ghp_1234567890123456789012"]);
+        assert.ok(mergeOnPeer.library.skills.some(s => s.id === "ghp_1234567890123456789012"), "Shared-only removal record must preserve unconfirmed local copy on peer device");
+        assert.deepEqual(mergeOnPeer.removed, [], "Unconfirmed local copy must NOT be removed by shared-only removal record");
+        assert.equal(mergeOnPeer.spaceOutdated, false, "Preserved older local copy must NOT re-upload over shared removal record");
+
+        // Contrast: a regular global hashed tombstone (without `scope: "remote"`) still deletes matching skills on peer devices!
+        const globalPeerRemote = {
+            ...peerRemote,
+            deleted: peerRemote.deleted.map(d => (d.idHash === expectedHash ? { idHash: d.idHash, at: d.at } : d)),
+        };
+        const mergeGlobal = model.mergeSpaceLibrary(
+            { version: 3, skills: [model.normalizeLibrary({ skills: [remoteSpaceDoc.skills[2]] }).skills[0]] },
+            globalPeerRemote,
+            "dev-peer",
+            Date.now(),
+            new Map()
+        );
+        assert.deepEqual(mergeGlobal.library.skills.map(s => s.id), ["clean_remote"], "Global hashed tombstone must still delete on peer devices");
+        assert.deepEqual(mergeGlobal.removed, ["ghp_1234567890123456789012"]);
     }],
 
     ["SEC-16: Host-verified UI access control for isolated skills & delete confirmation + host-verified chat identity for review paging", async () => {
@@ -1052,6 +1075,13 @@ export const securityTests = [
                     spaceWrites += 1;
                     spaceFile = content;
                     return { ok: true };
+                },
+                edit: async (_p, oldContent, newContent) => {
+                    if (spaceFile !== oldContent)
+                        return { operation: { successful: false, details: "conflict: content mismatch" } };
+                    spaceWrites += 1;
+                    spaceFile = newContent;
+                    return { operation: { successful: true, details: "ok" } };
                 },
             },
             SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
@@ -1377,6 +1407,15 @@ export const securityTests = [
                     spaceFile = content;
                     return { ok: true };
                 },
+                edit: async (_p, oldContent, newContent) => {
+                    if (failNextSpaceWrite)
+                        throw new Error("disk full / space write denied");
+                    if (spaceFile !== oldContent)
+                        return { operation: { successful: false, details: "conflict: content mismatch" } };
+                    spaceWrites += 1;
+                    spaceFile = newContent;
+                    return { operation: { successful: true, details: "ok" } };
+                },
             },
         };
         service.resetForTests();
@@ -1594,7 +1633,13 @@ export const securityTests = [
                 exists: async p => ({ exists: p.endsWith("library.json") }),
                 read: async () => {
                     readCount += 1;
-                    // Simulate another device writing concurrently right between runSpaceSync() read and pushSpaceIfChanged() conflict check!
+                    return { content: spaceFile };
+                },
+                write: async (_p, content) => {
+                    spaceFile = content;
+                    return { ok: true };
+                },
+                edit: async (_p, oldContent, newContent) => {
                     if (injectConflictOnRead) {
                         injectConflictOnRead = false;
                         const doc = JSON.parse(spaceFile);
@@ -1614,11 +1659,10 @@ export const securityTests = [
                         });
                         spaceFile = JSON.stringify(doc);
                     }
-                    return { content: spaceFile };
-                },
-                write: async (_p, content) => {
-                    spaceFile = content;
-                    return { ok: true };
+                    if (spaceFile !== oldContent)
+                        return { operation: { successful: false, details: "conflict: version mismatch" } };
+                    spaceFile = newContent;
+                    return { operation: { successful: true, details: "ok" } };
                 },
             },
         };
@@ -1646,24 +1690,14 @@ export const securityTests = [
         assert.equal(remainingRemote[0].scope, "remote");
         assert.equal(remainingRemote[0].hasLocalCopy, false);
 
-        // 2. Finding #2: Write-time shared version conflict triggers re-merge (preserving concurrent edits),
+        // 2. Finding #2: Atomic shared-side version conflict inside edit() triggers re-merge (preserving concurrent edits),
         //    AND local store save failure after Space write succeeds reports spaceSaved=true, localSaved=false (never falsely claims Space failed!)
-        // Flip injectConflictOnRead ON right after runSpaceSync's first read:
-        const origRead = globalThis.Tools.Files.read;
-        let purgeReadSeq = 0;
-        globalThis.Tools.Files.read = async () => {
-            purgeReadSeq += 1;
-            // Read #1 is inside attempt 0 runSpaceSync(); Read #2 is the pre-write conflict check -> inject concurrent edit!
-            if (purgeReadSeq === 2)
-                injectConflictOnRead = true;
-            return origRead();
-        };
-        // Also simulate local persistence failing ONLY during the final tombstone write (after Space write succeeds!):
-        const origWrite = globalThis.Tools.Files.write;
-        globalThis.Tools.Files.write = async (p, content) => {
-            const res = await origWrite(p, content);
-            // Only fail local store edit after Space write actually succeeded on the retry!
-            if (!content.includes("shared_secret_copy_222"))
+        injectConflictOnRead = true;
+        const origEdit = globalThis.Tools.Files.edit;
+        globalThis.Tools.Files.edit = async (p, oldContent, newContent) => {
+            const res = await origEdit(p, oldContent, newContent);
+            // Only fail local store edit after atomic Space write actually succeeded on the retry!
+            if (res?.operation?.successful === true && !newContent.includes("shared_secret_copy_222"))
                 failLocalStoreEdit = true;
             return res;
         };
@@ -1732,5 +1766,316 @@ export const securityTests = [
         assert.deepEqual(lint.scanSecrets('curl -b cookies.txt -b "a=<placeholder>; b=<你的 cookie>" https://api.example.com'), []);
         assert.deepEqual(lint.scanSecrets('curl -sLb "a=<placeholder>" -b "b=<placeholder>" https://api.example.com'), []);
         assert.equal(lint.redactSecrets("git checkout -b feature/auth && git switch -c dev"), "git checkout -b feature/auth && git switch -c dev");
+    }],
+
+    ["SEC-21: Shared-only purge scope, Space-read-failure local-only delete, atomic Objects expectedVersion CAS, no pre-commit local tombstone persist, and path-invoked curl cookie defense", async () => {
+        const model = require(path.join(root, "src/model.js"));
+        const context = require(path.join(root, "src/context.js"));
+        const traces = require(path.join(root, "src/service-traces.js"));
+        const pkg = "com.operit2.skill_distiller";
+        const uiMeta = {
+            callerContextKey: `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:iso3:0`,
+            currentRuntime: "main",
+            packageTarget: pkg,
+        };
+
+        // --- Part 1: Objects backend atomic expectedVersion CAS + shared-only purge preserves unconfirmed local copy + no local persistence before shared write succeeds ---
+        let objDoc = {
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-other",
+            deleted: [],
+            skills: [
+                {
+                    id: "dual_skill",
+                    description: "共享隔离副本",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Cookie: a=<placeholder>; xs=shared_only_secret_1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 2,
+                },
+                {
+                    id: "peer_clean",
+                    description: "共享技能 v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        };
+        let objVersionNum = 1;
+        let objVersion = `v${objVersionNum}`;
+        let failObjPut = false;
+        let failObjGet = false;
+        let injectConcurrentPut = false;
+        let failLocalStore = false;
+        let localStoreEditCalls = 0;
+
+        const persisted = new Map();
+        persisted.set("state", { version: 1, deviceId: "dev-sec21", ignoreChatIds: [], jobs: [] });
+        persisted.set("library", {
+            version: 3,
+            skills: [
+                {
+                    id: "dual_skill",
+                    description: "本机未确认副本",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Authorization: Bearer local_unconfirmed_secret_2\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 2000,
+                    version: 1,
+                },
+                {
+                    id: "peer_clean",
+                    description: "共享技能 v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "/space_sec21", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : undefined) }),
+                        edit: async fn => {
+                            localStoreEditCalls += 1;
+                            if (failLocalStore)
+                                throw new Error("local storage unavailable");
+                            return fn({ set: (k, v) => persisted.set(k, JSON.parse(JSON.stringify(v))) });
+                        },
+                    }),
+                },
+                objects: {
+                    open: async () => ({
+                        path: "/space_sec21/skill-library.objects.db",
+                        close: async () => {},
+                        collection: () => ({
+                            get: async () => {
+                                if (failObjGet)
+                                    throw new Error("shared space read error");
+                                return objDoc ? { value: JSON.parse(JSON.stringify(objDoc)), version: objVersion } : null;
+                            },
+                            put: async (_key, value, opts) => {
+                                if (failObjPut)
+                                    throw new Error("shared space write denied");
+                                // Simulate a true race right at the atomic server-side version check!
+                                if (injectConcurrentPut) {
+                                    injectConcurrentPut = false;
+                                    objVersionNum += 1;
+                                    objVersion = `v${objVersionNum}`;
+                                    objDoc.updatedAt = 9900;
+                                    objDoc.skills = objDoc.skills.map(s => s.id === "peer_clean"
+                                        ? { ...s, description: "另一台设备刚保存的 v2", version: 2, updatedAt: 9900 }
+                                        : s);
+                                    objDoc.skills.push({
+                                        id: "other_dev_saved",
+                                        description: "另一台设备刚新增",
+                                        content: "## 何时使用\n测试\n## 步骤\n1. 执行\n## 验证\n通过",
+                                        enabled: true,
+                                        createdAt: 9900,
+                                        updatedAt: 9900,
+                                        version: 1,
+                                    });
+                                }
+                                const expected = opts ? opts.expectedVersion : undefined;
+                                const actual = objDoc ? objVersion : null;
+                                if (expected !== undefined && expected !== actual) {
+                                    const err = new Error(`version conflict: expected ${expected}, actual ${actual}`);
+                                    err.code = "VERSION_CONFLICT";
+                                    throw err;
+                                }
+                                objVersionNum += 1;
+                                objVersion = `v${objVersionNum}`;
+                                objDoc = JSON.parse(JSON.stringify(value));
+                                return { version: objVersion };
+                            },
+                        }),
+                    }),
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-sec21" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+
+        await service.handleToolRequest({ action: "library_list" }, uiMeta);
+        const targetHash = model.tombstoneHashFor("dual_skill");
+
+        // 1a. Finding #4: Shared write fails AND local storage fails -> removal record MUST NOT be persisted locally,
+        //     so restarting and syncing after Space recovers MUST NOT delete the shared copy!
+        failObjPut = true;
+        failLocalStore = true;
+        const editsBeforeFailPurge = localStoreEditCalls;
+        const failedPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: targetHash, confirmed: true },
+            uiMeta
+        );
+        failObjPut = false;
+        failLocalStore = false;
+        assert.equal(failedPurge.ok, false);
+        assert.equal(failedPurge.spaceSaved, false);
+        assert.equal(failedPurge.localSaved, false);
+        assert.equal(localStoreEditCalls, editsBeforeFailPurge, "Failed shared purge must NEVER attempt local tombstone write before shared write succeeds");
+        assert.ok(!(persisted.get("state").pendingTombstones || []).some(t => t.idHash === targetHash), "No removal record may be persisted locally when shared write failed");
+        // Restart & sync: shared copy must STILL be intact and awaiting confirmation!
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        assert.ok(objDoc.skills.some(s => s.id === "dual_skill"), "Restart + sync after failed purge MUST NOT delete shared copy");
+
+        // 1b. Finding #3 & #1: Atomic expectedVersion conflict inside put() triggers re-read & merge, preserves concurrent
+        //     edits, succeeds on retry, AND writes a `scope: "remote"` removal record that PRESERVES the unconfirmed local copy on next sync!
+        injectConcurrentPut = true;
+        const okPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: targetHash, confirmed: true },
+            uiMeta
+        );
+        assert.equal(okPurge.ok, true);
+        assert.equal(okPurge.spaceSaved, true);
+        assert.equal(okPurge.localSaved, true);
+        assert.equal(okPurge.retries, 1, "Must detect atomic expectedVersion conflict and retry after re-merge");
+        assert.ok(!objDoc.skills.some(s => s.id === "dual_skill"), "Shared copy removed after confirmed atomic purge");
+        assert.ok(objDoc.skills.some(s => s.id === "other_dev_saved"), "Concurrent device's newly saved skill preserved");
+        assert.equal(objDoc.skills.find(s => s.id === "peer_clean").version, 2, "Concurrent device's edit preserved");
+        assert.ok(objDoc.deleted.some(d => d.idHash === targetHash && d.scope === "remote"), "Shared purge record must carry scope: 'remote'");
+        assert.ok((persisted.get("state").pendingTombstones || []).some(t => t.idHash === targetHash && t.scope === "remote"), "Removal record persisted locally ONLY after shared write succeeded");
+
+        // Next sync (and fresh restart sync!) MUST PRESERVE this device's unconfirmed local copy of `dual_skill`!
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        const localAfterNextSync = await service.handleToolRequest({ action: "library_list" }, uiMeta);
+        assert.ok(localAfterNextSync.some(s => s.id === "dual_skill"), "Confirming ONLY shared removal MUST preserve unconfirmed local copy on subsequent syncs");
+        assert.ok(!objDoc.skills.some(s => s.id === "dual_skill"), "Preserved local copy must NOT resurrect into Space");
+
+        // --- Part 2: Finding #2: Deleting local skill while Space read fails MUST only delete local copy; recovering sync MUST NOT delete same-name shared copy ---
+        // Restore a shared quarantined copy AND a clean shared copy in Space, then fail Space reads during local delete:
+        objDoc.skills.push({
+            id: "read_fail_shared",
+            description: "共享同名隔离副本",
+            content: "## 何时使用\n测试\n## 步骤\n1. Cookie: sid=shared_read_fail_secret_3\n## 验证\n通过",
+            enabled: true,
+            createdAt: 1000,
+            updatedAt: 5000,
+            version: 1,
+        });
+        objVersionNum += 1;
+        objVersion = `v${objVersionNum}`;
+        const curLib = persisted.get("library");
+        curLib.skills.push({
+            id: "read_fail_shared",
+            description: "本机同名副本",
+            content: "## 何时使用\n测试\n## 步骤\n1. Authorization: Bearer local_read_fail_secret_4\n## 验证\n通过",
+            enabled: true,
+            createdAt: 1000,
+            updatedAt: 3000,
+            version: 1,
+        });
+        persisted.set("library", curLib);
+
+        failObjGet = true;
+        service.resetForTests();
+        const delWhileReadFailed = await service.handleToolRequest(
+            { action: "library_delete", id: "read_fail_shared", confirmed: true },
+            uiMeta
+        );
+        assert.equal(delWhileReadFailed.ok, true);
+        assert.equal(delWhileReadFailed.localOnlyDelete, true);
+        assert.equal(delWhileReadFailed.spaceReadFailed, true);
+        assert.ok(!persisted.get("library").skills.some(s => s.id === "read_fail_shared"), "Local copy deleted");
+        assert.ok(!(persisted.get("state").pendingTombstones || []).some(t => t.id === "read_fail_shared" || t.idHash === model.tombstoneHashFor("read_fail_shared")), "MUST NOT record tombstone when Space read failed");
+
+        // Recover Space read & restart -> sync MUST preserve the same-name shared copy for separate confirmation!
+        failObjGet = false;
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        assert.ok(objDoc.skills.some(s => s.id === "read_fail_shared"), "Recovering sync MUST NOT delete same-name shared copy after local delete during Space read failure");
+        const stRecovered = await service.handleToolRequest({ action: "sync_status" }, uiMeta);
+        assert.ok((stRecovered.unsafeSkills || []).some(u => u.scope === "remote" && u.id === "read_fail_shared"), "Shared copy must remain pending separate confirmation");
+
+        // --- Part 3: Fail-closed when shared Files backend has NO atomic edit/apply/create ---
+        let rawSpaceOnlyWrite = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-old",
+            deleted: [],
+            skills: [{
+                id: "no_atomic_shared",
+                description: "远端隔离",
+                content: "## 何时使用\n测试\n## 步骤\n1. Cookie: sid=no_atomic_secret\n## 验证\n通过",
+                enabled: true,
+                createdAt: 1000,
+                updatedAt: 5000,
+                version: 1,
+            }],
+        });
+        let blindWrites = 0;
+        delete globalThis.Tools.Storage.objects;
+        globalThis.Tools.Files = {
+            exists: async () => ({ exists: true }),
+            read: async () => ({ content: rawSpaceOnlyWrite }),
+            write: async (_p, c) => {
+                blindWrites += 1;
+                rawSpaceOnlyWrite = c;
+                return { ok: true };
+            },
+        };
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        const writesBeforePurge = blindWrites;
+        const noAtomicPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: model.tombstoneHashFor("no_atomic_shared"), confirmed: true },
+            uiMeta
+        );
+        assert.equal(noAtomicPurge.ok, false, "Purge MUST fail closed without an atomic shared write primitive");
+        assert.equal(noAtomicPurge.spaceSaved, false);
+        assert.equal(blindWrites, writesBeforePurge, "Purge MUST NOT fall back to non-atomic blind Tools.Files.write");
+        assert.ok(rawSpaceOnlyWrite.includes("no_atomic_secret"));
+
+        // --- Part 4: Finding #5: Path-invoked curl (absolute & relative, Unix & Windows, .exe, quoted, backtick, JSON, multiline) ---
+        const pathCurlCases = [
+            ['/usr/bin/curl -b "a=<placeholder>; xs=path_ck_1" https://api.example.com', "path_ck_1"],
+            ['./curl -b "a=<placeholder>" -b "sid=path_ck_2" https://api.example.com', "path_ck_2"],
+            ['../bin/curl -sLb"tok=path_ck_3" https://api.example.com', "path_ck_3"],
+            ['tools/curl --cookie "a=<placeholder>; auth=path_ck_4" https://api.example.com', "path_ck_4"],
+            ["~/bin/curl -b 'session=path_ck_5' https://api.example.com", "path_ck_5"],
+            ['C:\\Windows\\System32\\curl.exe -b "a=<placeholder>; sid=path_ck_6" https://api.example.com', "path_ck_6"],
+            ['.\\curl.exe -b sid=path_ck_7 https://api.example.com', "path_ck_7"],
+            ['"/usr/local/bin/curl" -b "sid=path_ck_8" https://api.example.com', "path_ck_8"],
+            ['"C:\\Program Files\\curl\\bin\\curl.exe" -b "a=<placeholder>; xs=path_ck_9" https://api.example.com', "path_ck_9"],
+            ['`/usr/bin/curl -b "sid=path_ck_10" https://api.example.com`', "path_ck_10"],
+            ['/opt/curl/bin/curl -H "Accept: */*" \\\n  -b "a=<placeholder>" \\\n  -b "xs=path_ck_11" https://api.example.com', "path_ck_11"],
+            ['{"cmd": "/usr/bin/curl -b \\"a=<placeholder>\\" -b \\"xs=path_ck_12\\" https://api.example.com"}', "path_ck_12"],
+        ];
+        for (const [cmd, secret] of pathCurlCases) {
+            assert.ok(lint.scanSecrets(cmd).length > 0, `scanSecrets MUST block path-invoked curl cookie: ${cmd}`);
+            const redacted = lint.redactSecrets(cmd);
+            assertNoLeaks(redacted, [secret], cmd);
+            const transcript = context.buildTranscript([{ sender: "user", content: cmd, timestamp: 1000 }], 6000);
+            assert.ok(!transcript.includes(secret), `buildTranscript leaked path-invoked curl cookie (${secret}): ${transcript}`);
+            const evParams = traces.summarizeParams({ cmd });
+            assert.ok(!evParams.includes(secret), `summarizeParams leaked path-invoked curl cookie (${secret}): ${evParams}`);
+        }
+        // Save gate blocks path-invoked curl cookie too
+        const blockedPathSave = await service.librarySave({
+            name: "path_curl_blocked",
+            description: "测试路径 curl 拦截",
+            content: '## 何时使用\n测试\n## 步骤\n1. /usr/bin/curl -b "a=<placeholder>; xs=save_path_secret" https://api.example.com\n## 验证\n通过',
+        });
+        assert.equal(blockedPathSave.saved, false);
+        // Safe path-invoked curl commands (cookie jar & all-placeholder) and URLs containing /curl MUST pass without false positives
+        assert.deepEqual(lint.scanSecrets("/usr/bin/curl -b cookies.txt https://api.example.com"), []);
+        assert.deepEqual(lint.scanSecrets('./curl -b "a=<placeholder>; b=<你的 cookie>" https://api.example.com'), []);
+        assert.deepEqual(lint.scanSecrets('C:\\Windows\\System32\\curl.exe -b "a=<placeholder>" https://api.example.com'), []);
+        assert.equal(lint.redactSecrets("https://example.com/curl -b branch_name"), "https://example.com/curl -b branch_name");
+        assert.equal(lint.redactSecrets("git checkout -b feature/curl"), "git checkout -b feature/curl");
     }],
 ];

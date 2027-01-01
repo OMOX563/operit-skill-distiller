@@ -177,9 +177,11 @@ function Screen(ctx) {
             }
             else {
                 const label = result.displayId || displayId || "目标技能";
-                await ctx.showToast(result.preservedRemoteUnsafe
-                    ? `已删除本机副本「${label}」（同名共享隔离副本已保留，如需移除请在上方单独确认）`
-                    : `已删除技能 ${label}`);
+                await ctx.showToast(result.localOnlyDelete
+                    ? `读取共享空间失败，仅已删除本机副本「${label}」（如存在同名共享副本，恢复同步后需另行确认）`
+                    : (result.preservedRemoteUnsafe
+                        ? `已删除本机副本「${label}」（同名共享隔离副本已保留，如需移除请在上方单独确认）`
+                        : `已删除技能 ${label}`));
                 if (detail && detail.id === id) {
                     setDetail(null);
                     setView("list");

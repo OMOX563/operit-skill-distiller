@@ -111,7 +111,9 @@ function scrubRawSavedState(saved) {
         const migrated = nextSaved.pendingTombstones.map(entry => {
             if (entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.id === "string" && (0, lint_js_1.isSensitiveSkillId)(entry.id)) {
                 tombDirty = true;
-                return { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at };
+                return entry.scope === "remote"
+                    ? { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at, scope: "remote" }
+                    : { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at };
             }
             return entry;
         });
@@ -175,17 +177,18 @@ async function open() {
         for (const item of loadedState.pendingTombstones) {
             if (!item || typeof item.at !== "number" || item.at < cutoff)
                 continue;
+            const scope = item.scope === "remote" ? "remote" : "all";
             if ((0, model_js_1.isTombstoneHash)(item.idHash)) {
-                runtime_js_1.ctx.spaceTombstones.set(item.idHash, Math.max(item.at, runtime_js_1.ctx.spaceTombstones.get(item.idHash) ?? 0));
+                (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, item.idHash, item.at, scope);
             }
             else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id)) {
                 if ((0, lint_js_1.isSensitiveSkillId)(item.id)) {
                     const hashed = (0, model_js_1.tombstoneHashFor)(item.id);
-                    runtime_js_1.ctx.spaceTombstones.set(hashed, Math.max(item.at, runtime_js_1.ctx.spaceTombstones.get(hashed) ?? 0));
+                    (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, hashed, item.at, scope);
                     postScrubDirty = true;
                 }
                 else {
-                    runtime_js_1.ctx.spaceTombstones.set(item.id, Math.max(item.at, runtime_js_1.ctx.spaceTombstones.get(item.id) ?? 0));
+                    (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, item.id, item.at, scope);
                 }
             }
         }
