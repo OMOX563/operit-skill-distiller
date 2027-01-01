@@ -8,6 +8,7 @@ exports.onRuntimeEvent = onRuntimeEvent;
 exports.tick = tick;
 exports.chatPage = chatPage;
 exports.chatPageForHost = chatPageForHost;
+exports.captureChatCutoff = captureChatCutoff;
 exports.notifyJobCompletion = notifyJobCompletion;
 const model_js_1 = require("./model.js");
 const prompt_js_1 = require("./prompt.js");
@@ -185,6 +186,7 @@ function onRuntimeEvent(payload) {
             (0, traces_js_1.clearRepeatPattern)(patternHash);
         const evidence = (0, model_js_1.buildEvidence)(traceEntries);
         (0, traces_js_1.clearTrace)(chatId);
+        const cutoff = await captureChatCutoff(chatId, now);
         const job = (0, model_js_1.createJob)({
             chatId,
             title: (0, model_js_1.sanitizeTitle)((0, lint_js_1.redactSecrets)(payload.taskTitle)),
@@ -193,6 +195,7 @@ function onRuntimeEvent(payload) {
             dueAt: now + config.delayMinutes * 60000,
             signal: decision.signal,
             usedSkills,
+            cutoff,
         });
         if (evidence)
             job.evidence = evidence;
@@ -370,24 +373,200 @@ async function readChatTitle(chatId) {
         return "";
     }
 }
-async function readTranscript(chatId) {
-    let result;
+function messageIdOf(message) {
+    if (!message || typeof message !== "object")
+        return "";
+    if (typeof message.id === "string" && message.id.trim())
+        return message.id.trim();
+    if (typeof message.id === "number" && Number.isFinite(message.id))
+        return String(message.id);
+    return "";
+}
+function messageTimestampOf(message) {
+    if (!message || typeof message !== "object")
+        return 0;
+    return typeof message.timestamp === "number" && Number.isFinite(message.timestamp) && message.timestamp > 0
+        ? Math.trunc(message.timestamp)
+        : 0;
+}
+function messageFingerprintOf(message) {
+    const sender = message && typeof message.sender === "string" ? message.sender : "";
+    const ts = messageTimestampOf(message);
+    const content = message && typeof message.content === "string" ? message.content : "";
+    return (0, model_js_1.sha256Hex)(`${sender}\0${ts}\0${content}`).slice(0, 16);
+}
+function toChronologicalMessages(rawMessages, requestedOrder) {
+    if (!Array.isArray(rawMessages) || rawMessages.length <= 1)
+        return Array.isArray(rawMessages) ? rawMessages.slice() : [];
+    const timestamps = rawMessages.map(messageTimestampOf).filter(ts => ts > 0);
+    if (timestamps.length >= 2) {
+        if (timestamps[0] > timestamps[timestamps.length - 1])
+            return rawMessages.slice().reverse();
+        if (timestamps[0] < timestamps[timestamps.length - 1])
+            return rawMessages.slice();
+    }
+    return requestedOrder === "desc" ? rawMessages.slice().reverse() : rawMessages.slice();
+}
+/**
+ * Captures the conversation's end-of-turn message bookmark at queue time so neither
+ * delayed transcript generation nor later subagent paging ever reads messages sent
+ * in subsequent turns. Stores only IDs, timestamps, and non-reversible SHA-256 hashes.
+ */
+async function captureChatCutoff(chatId, queuedAt = Date.now()) {
+    const fallback = { queuedAt: Math.trunc(queuedAt) };
+    if (typeof Tools === "undefined" || typeof Tools.Chat?.getMessages !== "function")
+        return { ...fallback, captureFailed: true };
     try {
-        result = await Tools.Chat.getMessages(chatId, { order: "desc", limit: 30 });
+        const result = await Tools.Chat.getMessages(chatId, { order: "desc", limit: 5 });
+        if (!Array.isArray(result?.messages))
+            return { ...fallback, captureFailed: true };
+        const msgs = toChronologicalMessages(result.messages, "desc");
+        const cutoff = {
+            hadMessages: msgs.length > 0,
+            queuedAt: Math.trunc(queuedAt),
+        };
+        const total = typeof result.total === "number" && Number.isFinite(result.total) && result.total >= 0
+            ? Math.trunc(result.total)
+            : (typeof result.totalCount === "number" && Number.isFinite(result.totalCount) && result.totalCount >= 0
+                ? Math.trunc(result.totalCount)
+                : -1);
+        if (total >= 0)
+            cutoff.totalCount = total;
+        if (msgs.length > 0) {
+            const last = msgs[msgs.length - 1];
+            const lastId = messageIdOf(last);
+            if (lastId)
+                cutoff.lastMessageId = lastId;
+            let maxTs = 0;
+            for (const item of msgs) {
+                const ts = messageTimestampOf(item);
+                if (ts > maxTs)
+                    maxTs = ts;
+            }
+            if (maxTs > 0)
+                cutoff.lastTimestamp = maxTs;
+            const tail = msgs.slice(-3).map(messageFingerprintOf);
+            if (tail.length > 0)
+                cutoff.tailFingerprints = tail;
+        }
+        return cutoff;
     }
     catch (error) {
-        (0, logger_js_1.logWarn)("spawn", "transcript-read-failed", { chat: chatId, error: (0, model_js_1.errorText)(error) });
+        (0, logger_js_1.logWarn)("trigger", "cutoff-capture-failed", { chat: chatId, error: (0, model_js_1.errorText)(error) });
+        return { ...fallback, captureFailed: true };
+    }
+}
+function sliceMessagesUpToCutoff(messages, cutoff, createdAtFallback) {
+    if (!Array.isArray(messages) || messages.length === 0)
+        return { messages: [], anchorFound: Boolean(cutoff && cutoff.hadMessages === false) };
+    if (!cutoff) {
+        // Legacy queued jobs created before v1.1.7: apply real epoch-ms `createdAt` guard when both sides use real timestamps.
+        if (typeof createdAtFallback === "number" && createdAtFallback > 1000000000000) {
+            const hasRealTs = messages.some(msg => messageTimestampOf(msg) > 1000000000000);
+            if (hasRealTs) {
+                return {
+                    messages: messages.filter(msg => {
+                        const ts = messageTimestampOf(msg);
+                        return ts === 0 || ts <= createdAtFallback;
+                    }),
+                    anchorFound: true,
+                };
+            }
+        }
+        return { messages: messages.slice(), anchorFound: true };
+    }
+    if (cutoff.hadMessages === false)
+        return { messages: [], anchorFound: true };
+    // 1. Exact message ID anchor (strictest, immune to identical timestamps).
+    if (typeof cutoff.lastMessageId === "string" && cutoff.lastMessageId) {
+        for (let i = messages.length - 1; i >= 0; i--) {
+            if (messageIdOf(messages[i]) === cutoff.lastMessageId) {
+                return { messages: messages.slice(0, i + 1), anchorFound: true };
+            }
+        }
+    }
+    // 2. Non-reversible SHA-256 tail fingerprint sequence match (handles messages without IDs).
+    if (Array.isArray(cutoff.tailFingerprints) && cutoff.tailFingerprints.length > 0) {
+        const fps = cutoff.tailFingerprints;
+        const msgFps = messages.map(messageFingerprintOf);
+        if (fps.length > 1) {
+            for (let i = messages.length - 1; i >= fps.length - 1; i--) {
+                let matched = true;
+                for (let k = 0; k < fps.length; k++) {
+                    if (msgFps[i - (fps.length - 1) + k] !== fps[k]) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched)
+                    return { messages: messages.slice(0, i + 1), anchorFound: true };
+            }
+        }
+        const lastFp = fps[fps.length - 1];
+        for (let i = messages.length - 1; i >= 0; i--) {
+            if (msgFps[i] === lastFp) {
+                const ts = messageTimestampOf(messages[i]);
+                if (!cutoff.lastTimestamp || ts === 0 || ts <= cutoff.lastTimestamp)
+                    return { messages: messages.slice(0, i + 1), anchorFound: true };
+            }
+        }
+    }
+    // 3. Timestamp boundary fallback (`<= lastTimestamp` or `<= queuedAt`).
+    const maxTs = typeof cutoff.lastTimestamp === "number" && cutoff.lastTimestamp > 0
+        ? cutoff.lastTimestamp
+        : (typeof cutoff.queuedAt === "number" && cutoff.queuedAt > 0 ? cutoff.queuedAt : 0);
+    if (maxTs > 0) {
+        const anyTs = messages.some(msg => messageTimestampOf(msg) > 0);
+        if (anyTs) {
+            const kept = messages.filter(msg => {
+                const ts = messageTimestampOf(msg);
+                return ts > 0 && ts <= maxTs;
+            });
+            return { messages: kept, anchorFound: kept.length > 0 };
+        }
+    }
+    // 4. Fail closed: if a cutoff bookmark was recorded and no message matched or satisfied
+    //    the boundary, never hand newer unverified messages to the subagent.
+    return { messages: [], anchorFound: false };
+}
+async function fetchMessagesUpToCutoff(chatId, cutoff, neededCount, createdAtFallback) {
+    const MAX_FETCH_LIMIT = 400;
+    let fetchLimit = Math.min(MAX_FETCH_LIMIT, Math.max(neededCount + 20, 60));
+    let lastRawLen = -1;
+    let sliced = [];
+    for (let round = 0; round < 4; round++) {
+        const result = await Tools.Chat.getMessages(chatId, { order: "desc", limit: fetchLimit });
+        if (!Array.isArray(result?.messages))
+            throw new Error("chat messages response has no messages array");
+        const raw = result.messages;
+        const chronological = toChronologicalMessages(raw, "desc");
+        const cut = sliceMessagesUpToCutoff(chronological, cutoff, createdAtFallback);
+        sliced = cut.messages;
+        // Stop expanding if we already have enough pre-cutoff messages, hit the end of chat history,
+        // or the host ignored `limit` and returned the exact same array size.
+        if ((cut.anchorFound && sliced.length >= neededCount) || raw.length < fetchLimit || raw.length === lastRawLen || fetchLimit >= MAX_FETCH_LIMIT) {
+            break;
+        }
+        lastRawLen = raw.length;
+        fetchLimit = Math.min(MAX_FETCH_LIMIT, fetchLimit * 2);
+    }
+    return sliced;
+}
+async function readTranscript(job) {
+    let messages;
+    try {
+        messages = await fetchMessagesUpToCutoff(job.chatId, job.cutoff, 30, job.createdAt);
+    }
+    catch (error) {
+        (0, logger_js_1.logWarn)("spawn", "transcript-read-failed", { chat: job.chatId, error: (0, model_js_1.errorText)(error) });
         throw new Error(`read chat messages failed: ${(0, model_js_1.errorText)(error)}`);
     }
-    if (!Array.isArray(result?.messages)) {
-        (0, logger_js_1.logWarn)("spawn", "transcript-unexpected", { chat: chatId });
-        throw new Error("chat messages response has no messages array");
-    }
-    const messages = result.messages.slice().reverse();
-    const text = (0, context_js_1.buildTranscript)(messages, model_js_1.MAX_TRANSCRIPT_CHARS);
+    const windowMessages = messages.slice(-30);
+    const text = (0, context_js_1.buildTranscript)(windowMessages, model_js_1.MAX_TRANSCRIPT_CHARS);
     let lastSender = "";
-    for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
+    let anyAssistantReply = false;
+    for (let index = windowMessages.length - 1; index >= 0; index--) {
+        const message = windowMessages[index];
         if (message === null || typeof message !== "object")
             continue;
         const sender = typeof message.sender === "string" ? message.sender : "";
@@ -395,11 +574,15 @@ async function readTranscript(chatId) {
             continue;
         if (typeof message.content !== "string" || !message.content.trim())
             continue;
-        lastSender = sender;
-        break;
+        if (!lastSender)
+            lastSender = sender;
+        if (sender === "assistant" || sender === "ai") {
+            anyAssistantReply = true;
+            break;
+        }
     }
-    const hasFinalReply = lastSender === "assistant" || lastSender === "ai";
-    return { text, messageCount: messages.length, hasFinalReply };
+    const hasFinalReply = lastSender === "assistant" || lastSender === "ai" || (job.manual === true && anyAssistantReply);
+    return { text, messageCount: windowMessages.length, hasFinalReply };
 }
 async function dispatch(job, config, current) {
     job.status = "spawning";
@@ -419,7 +602,7 @@ async function dispatch(job, config, current) {
     try {
         const title = job.title || await readChatTitle(job.chatId);
         job.title = (0, model_js_1.sanitizeTitle)((0, lint_js_1.redactSecrets)(title));
-        const snapshot = await readTranscript(job.chatId);
+        const snapshot = await readTranscript(job);
         transcriptChars = snapshot.text.length;
         if (!snapshot.hasFinalReply) {
             job.status = "skipped";
@@ -530,9 +713,7 @@ function chatPage(originChatIdInput, pageInput, limitInput) {
         }
         let messages = [];
         try {
-            const result = await Tools.Chat.getMessages(job.chatId, { order: "desc", limit: (page + 1) * limit });
-            const raw = Array.isArray(result?.messages) ? result.messages : [];
-            messages = raw.slice().reverse();
+            messages = await fetchMessagesUpToCutoff(job.chatId, job.cutoff, (page + 1) * limit, job.createdAt);
         }
         catch (error) {
             (0, logger_js_1.logWarn)("ipc", "chat-page-failed", { chat: job.chatId, error: (0, model_js_1.errorText)(error) });

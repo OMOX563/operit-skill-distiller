@@ -845,12 +845,13 @@ export const securityTests = [
         assert.ok(!spaceFile.includes("ghp_1234567890123456789012"), "Purged sensitive skill ID must NEVER appear in Space JSON");
         assert.ok(!JSON.stringify(persistedOldDev.get("state")).includes("ghp_1234567890123456789012"), "Purged sensitive skill ID must NEVER appear in pendingTombstones");
         const spaceAfterDel = JSON.parse(spaceFile);
-        assert.ok(spaceAfterDel.deleted.some(d => d.idHash === expectedHash && !d.id && d.scope === "remote"), "Shared purge record must be scoped to remote copy");
+        assert.ok(!spaceAfterDel.deleted.some(d => d.idHash === expectedHash), "Shared-only purge must NOT write into global deleted array");
+        assert.ok((spaceAfterDel.sharedPurged || []).some(d => d.idHash === expectedHash && !d.id), "Shared purge record must be stored in cross-version-safe sharedPurged array");
 
         // Unconfirmed remote-only unsafe skill `remote_bad_array` is preserved in Space until user confirms purging it
         assert.ok(spaceAfterDel.skills.some(s => s.id === "remote_bad_array"), "Unconfirmed remote-only unsafe skill must remain preserved in Space");
 
-        // Another device holding an UNCONFIRMED local copy of `ghp_...` syncs -> shared-only (`scope: "remote"`)
+        // Another device holding an UNCONFIRMED local copy of `ghp_...` syncs -> shared-only (`sharedPurged`)
         // removal record MUST preserve that unconfirmed local copy during merge (and NOT re-upload it to Space)!
         const peerRemote = model.normalizeSpaceDocument(spaceAfterDel);
         peerRemote.skills = peerRemote.skills.filter(s => !lint.inspectSkillSafety(s).unsafe);
@@ -865,10 +866,11 @@ export const securityTests = [
         assert.deepEqual(mergeOnPeer.removed, [], "Unconfirmed local copy must NOT be removed by shared-only removal record");
         assert.equal(mergeOnPeer.spaceOutdated, false, "Preserved older local copy must NOT re-upload over shared removal record");
 
-        // Contrast: a regular global hashed tombstone (without `scope: "remote"`) still deletes matching skills on peer devices!
+        // Contrast: a regular global hashed tombstone (in `deleted`) still deletes matching skills on peer devices!
         const globalPeerRemote = {
             ...peerRemote,
-            deleted: peerRemote.deleted.map(d => (d.idHash === expectedHash ? { idHash: d.idHash, at: d.at } : d)),
+            deleted: [...peerRemote.deleted, { idHash: expectedHash, at: Date.now() }],
+            sharedPurged: [],
         };
         const mergeGlobal = model.mergeSpaceLibrary(
             { version: 3, skills: [model.normalizeLibrary({ skills: [remoteSpaceDoc.skills[2]] }).skills[0]] },
@@ -1126,7 +1128,8 @@ export const securityTests = [
         const docAfterPurge = JSON.parse(spaceFile);
         assert.ok(!docAfterPurge.skills.some(s => s.id === remoteBadId), "Confirmed purge must remove remote shared copy");
         assert.ok(!spaceFile.includes(remoteBadId), "Purged sensitive ID must NOT appear anywhere in Space JSON");
-        assert.ok(docAfterPurge.deleted.some(d => d.idHash === remoteHash));
+        assert.ok(!docAfterPurge.deleted.some(d => d.idHash === remoteHash), "Shared purge must NOT add global deleted entry");
+        assert.ok((docAfterPurge.sharedPurged || []).some(d => d.idHash === remoteHash), "Shared purge must be recorded in sharedPurged");
 
         // 5. Re-syncing clean Space without remote unsafe skills does 0 writes
         const writesBefore = spaceWrites;
@@ -1493,22 +1496,24 @@ export const securityTests = [
         // Concurrent edits from Device B were already pulled during re-read!
         assert.ok(JSON.parse(spaceFile).skills.some(s => s.id === "peer_added_skill"));
 
-        // Now write succeeds: confirmed purge MUST preserve Device B's `peer_added_skill` & `clean_a` v2 AND replace quarantined `shared_conflict` with clean local copy!
+        // Now write succeeds: confirmed purge MUST preserve Device B's `peer_added_skill` & `clean_a` v2,
+        // remove ONLY the shared quarantined copy of `shared_conflict`, and NEVER auto-publish local copy!
         failNextSpaceWrite = false;
         const okPurge = await service.handleToolRequest(
             { action: "library_purge_remote_unsafe", idHash: pendingRemote.idHash, confirmed: true },
             realUiMeta
         );
         assert.equal(okPurge.ok, true);
-        assert.equal(okPurge.replacedWithLocal, true);
+        assert.equal(okPurge.replacedWithLocal, false);
         const spaceAfterPurge = JSON.parse(spaceFile);
         assert.ok(!spaceFile.includes("real_remote_cookie_999"), "Quarantined secret must be removed from Space after confirmed purge");
         assert.ok(spaceAfterPurge.skills.some(s => s.id === "peer_added_skill"), "Purge must preserve other device's newly added skill");
         const cleanAAfterPurge = spaceAfterPurge.skills.find(s => s.id === "clean_a");
         assert.equal(cleanAAfterPurge.version, 2, "Purge must preserve other device's update to clean_a");
-        const replacedShared = spaceAfterPurge.skills.find(s => s.id === "shared_conflict");
-        assert.ok(replacedShared && replacedShared.updatedAt > 5000, "Confirmed cleanup replaces remote quarantined copy with clean local version");
-        assert.equal(replacedShared.description, "本机较旧安全版本");
+        assert.ok(!spaceAfterPurge.skills.some(s => s.id === "shared_conflict"), "Confirmed purge must ONLY remove shared copy and NOT auto-publish local version");
+        const localAfterPurge = await service.handleToolRequest({ action: "library_list" }, realUiMeta);
+        const localShared = localAfterPurge.find(s => s.id === "shared_conflict");
+        assert.ok(localShared && localShared.description === "本机较旧安全版本", "Local clean copy must remain preserved untouched on this device");
 
         // 3. Finding #4: Multi-cookie scanning across ALL pairs (header, curl -H, JSON, array, YAML list, curl --cookie/-b)
         const unsafeMultiCookies = [
@@ -1946,8 +1951,9 @@ export const securityTests = [
         assert.ok(!objDoc.skills.some(s => s.id === "dual_skill"), "Shared copy removed after confirmed atomic purge");
         assert.ok(objDoc.skills.some(s => s.id === "other_dev_saved"), "Concurrent device's newly saved skill preserved");
         assert.equal(objDoc.skills.find(s => s.id === "peer_clean").version, 2, "Concurrent device's edit preserved");
-        assert.ok(objDoc.deleted.some(d => d.idHash === targetHash && d.scope === "remote"), "Shared purge record must carry scope: 'remote'");
-        assert.ok((persisted.get("state").pendingTombstones || []).some(t => t.idHash === targetHash && t.scope === "remote"), "Removal record persisted locally ONLY after shared write succeeded");
+        assert.ok(!objDoc.deleted.some(d => d.idHash === targetHash), "Shared-only purge must NOT write into global deleted array");
+        assert.ok((objDoc.sharedPurged || []).some(d => d.idHash === targetHash), "Shared purge record must be stored in sharedPurged");
+        assert.ok((persisted.get("state").pendingSharedPurges || []).some(t => t.idHash === targetHash), "Shared purge record persisted locally in pendingSharedPurges ONLY after shared write succeeded");
 
         // Next sync (and fresh restart sync!) MUST PRESERVE this device's unconfirmed local copy of `dual_skill`!
         service.resetForTests();
@@ -2077,5 +2083,556 @@ export const securityTests = [
         assert.deepEqual(lint.scanSecrets('C:\\Windows\\System32\\curl.exe -b "a=<placeholder>" https://api.example.com'), []);
         assert.equal(lint.redactSecrets("https://example.com/curl -b branch_name"), "https://example.com/curl -b branch_name");
         assert.equal(lint.redactSecrets("git checkout -b feature/curl"), "git checkout -b feature/curl");
+    }],
+
+    ["SEC-22: Atomic-only purge writes, legacy skill-library.json migration & purge verification, no auto-publish local replacement, cross-version sharedPurged, shell-decoded curl options, and chat cutoff isolation", async () => {
+        const model = require(path.join(root, "src/model.js"));
+        const context = require(path.join(root, "src/context.js"));
+        const traces = require(path.join(root, "src/service-traces.js"));
+        const tools = require(path.join(root, "src/tools.js"));
+        const pkg = "com.operit2.skill_distiller";
+        const uiMeta = {
+            callerContextKey: `toolpkg_compose_dsl:${pkg}:skill_library:screen:${pkg}:skill_library:iso4:0`,
+            currentRuntime: "main",
+            packageTarget: pkg,
+        };
+
+        // --- Part 1 (Finding #1): ZERO blind Tools.Files.write during purge even when local has an unpushed clean skill;
+        //     concurrent device edit before purge is preserved via atomic edit conflict retry! ---
+        let spaceJson = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-other",
+            deleted: [],
+            skills: [
+                {
+                    id: "bad_remote",
+                    description: "远端隔离",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Cookie: xs=bad_remote_secret_1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 1,
+                },
+                {
+                    id: "shared_clean",
+                    description: "v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+        let blindWrites = 0;
+        let atomicEdits = 0;
+        let raceOnce = true;
+        const persisted1 = new Map();
+        persisted1.set("state", { version: 1, deviceId: "dev-a", ignoreChatIds: [], jobs: [] });
+        persisted1.set("library", {
+            version: 3,
+            skills: [
+                {
+                    // Local-only clean skill not yet in Space: previously caused `runSpaceSync()` inside purge to call blind `Tools.Files.write`!
+                    id: "local_unpushed",
+                    description: "本机未推送技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 本地\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 2000,
+                    updatedAt: 2000,
+                    version: 1,
+                },
+                {
+                    id: "shared_clean",
+                    description: "v1",
+                    content: "## 何时使用\n测试\n## 步骤\n1. v1\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                    version: 1,
+                },
+            ],
+        });
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "/space_sec22_1", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted1.has(k) ? JSON.parse(JSON.stringify(persisted1.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted1.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+            },
+            Files: {
+                exists: async () => ({ exists: true }),
+                read: async () => ({ content: spaceJson }),
+                write: async (_p, c) => {
+                    blindWrites += 1;
+                    spaceJson = c;
+                    return { ok: true };
+                },
+                edit: async (_p, oldContent, newContent) => {
+                    atomicEdits += 1;
+                    if (raceOnce) {
+                        raceOnce = false;
+                        const d = JSON.parse(spaceJson);
+                        d.updatedAt = 9000;
+                        d.skills.push({
+                            id: "peer_just_saved",
+                            description: "并发刚保存",
+                            content: "## 何时使用\n并发\n## 步骤\n1. 保留\n## 验证\n通过",
+                            enabled: true,
+                            createdAt: 9000,
+                            updatedAt: 9000,
+                            version: 1,
+                        });
+                        spaceJson = JSON.stringify(d);
+                    }
+                    if (spaceJson !== oldContent)
+                        return { operation: { successful: false, details: "conflict: content changed" } };
+                    spaceJson = newContent;
+                    return { operation: { successful: true, details: "ok" } };
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-a" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+        // Directly call purge without prior sync (so local_unpushed is STILL unpushed when purge runs!)
+        await service.handleToolRequest({ action: "library_list" }, uiMeta);
+        // Simulate a new unpushed local skill added right before purge without triggering write yet:
+        const libNow = persisted1.get("library");
+        libNow.skills.push({
+            id: "local_unpushed_2",
+            description: "本机未推送技能2",
+            content: "## 何时使用\n测试\n## 步骤\n1. 本地2\n## 验证\n通过",
+            enabled: true,
+            createdAt: 3000,
+            updatedAt: 3000,
+            version: 1,
+        });
+        persisted1.set("library", libNow);
+        service.resetForTests();
+        const blindBeforePurge = blindWrites;
+        const purge1 = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: model.tombstoneHashFor("bad_remote"), confirmed: true },
+            uiMeta
+        );
+        assert.equal(purge1.ok, true);
+        assert.equal(purge1.retries, 1, "Purge must retry after atomic edit conflict");
+        assert.equal(blindWrites, blindBeforePurge, "Purge flow must perform ZERO non-atomic Tools.Files.write calls");
+        assert.equal(atomicEdits, 2, "Every shared write in purge flow must use atomic edit CAS");
+        const doc1 = JSON.parse(spaceJson);
+        assert.ok(!doc1.skills.some(s => s.id === "bad_remote"));
+        assert.ok(doc1.skills.some(s => s.id === "peer_just_saved"), "Concurrent device's just-saved skill MUST be preserved");
+        assert.ok(doc1.skills.some(s => s.id === "local_unpushed_2"));
+
+        // --- Part 2 (Finding #2): Legacy skill-library.json migration cleanup & mandatory verification on purge ---
+        let legacyFileExists = true;
+        let legacyFileContent = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-old",
+            deleted: [],
+            skills: [
+                {
+                    id: "migrated_bad",
+                    description: "旧文件里的隔离技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. Cookie: xs=legacy_file_secret_2\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 1,
+                },
+                {
+                    id: "migrated_clean",
+                    description: "旧文件干净技能",
+                    content: "## 何时使用\n测试\n## 步骤\n1. 干净\n## 验证\n通过",
+                    enabled: true,
+                    createdAt: 1000,
+                    updatedAt: 5000,
+                    version: 1,
+                },
+            ],
+        });
+        let objStoreDoc = null;
+        let objVerNum = 0;
+        let blockLegacyDelete = true;
+        let blockLegacyEdit = true;
+        const persisted2 = new Map();
+        persisted2.set("state", { version: 1, deviceId: "dev-mig", ignoreChatIds: [], jobs: [] });
+        persisted2.set("library", { version: 3, skills: [] });
+        globalThis.ToolPkg = { getLocalDataDir: () => "/local", getSpaceDataDir: () => "/space_sec22_2", callDependency: async () => ({ agents: [] }) };
+        globalThis.Tools = {
+            Storage: {
+                dataStore: {
+                    open: async () => ({
+                        data: async () => ({ get: k => (persisted2.has(k) ? JSON.parse(JSON.stringify(persisted2.get(k))) : undefined) }),
+                        edit: async fn => fn({ set: (k, v) => persisted2.set(k, JSON.parse(JSON.stringify(v))) }),
+                    }),
+                },
+                objects: {
+                    open: async () => ({
+                        path: "/space_sec22_2/skill-library.objects.db",
+                        close: async () => {},
+                        collection: () => ({
+                            get: async () => (objStoreDoc ? { value: JSON.parse(JSON.stringify(objStoreDoc)), version: `v${objVerNum}` } : null),
+                            put: async (_key, value, opts) => {
+                                const expected = opts ? opts.expectedVersion : undefined;
+                                const actual = objStoreDoc ? `v${objVerNum}` : null;
+                                if (expected !== undefined && expected !== actual) {
+                                    const err = new Error("version conflict");
+                                    err.code = "VERSION_CONFLICT";
+                                    throw err;
+                                }
+                                objVerNum += 1;
+                                objStoreDoc = JSON.parse(JSON.stringify(value));
+                                return { version: `v${objVerNum}` };
+                            },
+                        }),
+                    }),
+                },
+            },
+            Files: {
+                exists: async () => ({ exists: legacyFileExists }),
+                read: async () => ({ content: legacyFileContent }),
+                edit: async (_p, oldC, newC) => {
+                    if (blockLegacyEdit)
+                        return { operation: { successful: false, details: "permission denied on legacy file" } };
+                    if (legacyFileContent !== oldC)
+                        return { operation: { successful: false, details: "conflict: mismatch" } };
+                    legacyFileContent = newC;
+                    return { operation: { successful: true, details: "ok" } };
+                },
+                deleteFile: async () => {
+                    if (blockLegacyDelete)
+                        throw new Error("delete denied");
+                    legacyFileExists = false;
+                    legacyFileContent = "";
+                    return { ok: true };
+                },
+            },
+            SoftwareSettings: { readEnvironmentVariable: async () => ({ exists: false }) },
+            System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-mig" }), sendNotification: async () => {}, toast: async () => {} },
+            Chat: { listAll: async () => ({ chats: [] }), getMessages: async () => ({ messages: [] }) },
+        };
+        service.resetForTests();
+
+        // 2a. Migration runs into Objects, deleteFile failed so legacy `skill-library.json` still retains `migrated_bad`.
+        await service.syncLibraryFromSpace();
+        assert.ok(objStoreDoc && objStoreDoc.skills.some(s => s.id === "migrated_bad"), "Objects migrated legacy skills");
+        assert.equal(legacyFileExists, true);
+
+        // 2b. While clearing legacy file fails, purge MUST fail closed and NEVER falsely report success!
+        const badMigHash = model.tombstoneHashFor("migrated_bad");
+        const failLegacyPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: badMigHash, confirmed: true },
+            uiMeta
+        );
+        assert.equal(failLegacyPurge.ok, false, "Purge MUST fail when legacy skill-library.json still retains the copy");
+        assert.equal(failLegacyPurge.spaceSaved, false);
+        assert.ok(legacyFileContent.includes("legacy_file_secret_2"));
+
+        // 2c. Once legacy file atomic edit succeeds, purge clears BOTH legacy file (verified!) AND Objects!
+        blockLegacyEdit = false;
+        const okLegacyPurge = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: badMigHash, confirmed: true },
+            uiMeta
+        );
+        assert.equal(okLegacyPurge.ok, true);
+        assert.equal(okLegacyPurge.spaceSaved, true);
+        assert.ok(!legacyFileContent.includes("legacy_file_secret_2"), "Legacy skill-library.json MUST have purged copy cleared");
+        assert.ok(!JSON.stringify(objStoreDoc).includes("legacy_file_secret_2"), "Objects DB MUST have purged copy cleared");
+        const legacyAfter = JSON.parse(legacyFileContent);
+        assert.ok(legacyAfter.skills.some(s => s.id === "migrated_clean"), "Other clean skills in legacy file preserved");
+        assert.ok(!(legacyAfter.deleted || []).some(d => d.idHash === badMigHash), "Legacy file must NOT receive a global deleted tombstone");
+
+        // 2d. Normal migration when deleteFile works automatically removes legacy `skill-library.json`!
+        legacyFileExists = true;
+        legacyFileContent = JSON.stringify({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-old",
+            deleted: [],
+            skills: [{
+                id: "clean_for_auto_del",
+                description: "测试自动清理旧文件",
+                content: "## 何时使用\n测试\n## 步骤\n1. ok\n## 验证\n通过",
+                enabled: true,
+                createdAt: 1000,
+                updatedAt: 5000,
+                version: 1,
+            }],
+        });
+        objStoreDoc = null;
+        objVerNum = 0;
+        blockLegacyDelete = false;
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        assert.equal(legacyFileExists, false, "Successful migration into Objects must clean up legacy skill-library.json");
+        assert.ok(objStoreDoc && objStoreDoc.skills.some(s => s.id === "clean_for_auto_del"));
+
+        // --- Part 3 & 4 (Findings #3 & #4): Purge NEVER replaces other devices' local copies + cross-version safe `sharedPurged` ---
+        objStoreDoc = {
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-origin",
+            deleted: [],
+            skills: [{
+                id: "shared_name_skill",
+                description: "共享含凭据副本",
+                content: "## 何时使用\n测试\n## 步骤\n1. Cookie: xs=shared_purge_only_3\n## 验证\n通过",
+                enabled: true,
+                createdAt: 1000,
+                updatedAt: 5000,
+                version: 2,
+            }],
+        };
+        objVerNum = 1;
+        legacyFileExists = false;
+        const persistedDevA = new Map();
+        persistedDevA.set("state", { version: 1, deviceId: "dev-A", ignoreChatIds: [], jobs: [] });
+        persistedDevA.set("library", {
+            version: 3,
+            skills: [{
+                // Even if Device A has a NEWER clean local copy (updatedAt 9000 > 5000), purging shared copy must NOT publish it!
+                id: "shared_name_skill",
+                description: "设备A自己的本机版本",
+                content: "## 何时使用\n测试\n## 步骤\n1. 设备A本地内容\n## 验证\n通过",
+                enabled: true,
+                createdAt: 1000,
+                updatedAt: 9000,
+                version: 3,
+            }],
+        });
+        globalThis.Tools.Storage.dataStore.open = async () => ({
+            data: async () => ({ get: k => (persistedDevA.has(k) ? JSON.parse(JSON.stringify(persistedDevA.get(k))) : undefined) }),
+            edit: async fn => fn({ set: (k, v) => persistedDevA.set(k, JSON.parse(JSON.stringify(v))) }),
+        });
+        service.resetForTests();
+        await service.syncLibraryFromSpace();
+        const sharedNameHash = model.tombstoneHashFor("shared_name_skill");
+        const purgeOnly = await service.handleToolRequest(
+            { action: "library_purge_remote_unsafe", idHash: sharedNameHash, confirmed: true },
+            uiMeta
+        );
+        assert.equal(purgeOnly.ok, true);
+        assert.equal(purgeOnly.replacedWithLocal, false, "Purge must NOT auto-publish Device A's local copy");
+        assert.ok(!objStoreDoc.skills.some(s => s.id === "shared_name_skill"), "Space must contain NO copy of shared_name_skill after shared-only purge");
+        assert.deepEqual(objStoreDoc.deleted, [], "Global `deleted` array must stay EMPTY so older devices (<= v1.1.5) NEVER delete their local copy");
+        assert.ok((objStoreDoc.sharedPurged || []).some(d => d.idHash === sharedNameHash), "Shared-only removal recorded in `sharedPurged`");
+
+        // Simulate Device B (modern v1.1.7) with its OWN local copy of `shared_name_skill` syncing against Space:
+        const devBLib = model.normalizeLibrary({
+            skills: [{
+                id: "shared_name_skill",
+                description: "设备B自己的本机版本",
+                content: "## 何时使用\n测试\n## 步骤\n1. 设备B本地内容\n## 验证\n通过",
+                enabled: true,
+                createdAt: 1000,
+                updatedAt: 3000,
+                version: 1,
+            }],
+        });
+        const mergedOnDevB = model.mergeSpaceLibrary(devBLib, model.normalizeSpaceDocument(objStoreDoc), "dev-B", Date.now(), new Map());
+        const bSkill = mergedOnDevB.library.skills.find(s => s.id === "shared_name_skill");
+        assert.ok(bSkill && bSkill.description === "设备B自己的本机版本", "Device B's local copy MUST be preserved completely untouched");
+        assert.equal(mergedOnDevB.spaceOutdated, false, "Device B's older local copy must NOT resurrect into Space");
+
+        // Simulate an OLD device (<= v1.1.5) that ONLY reads `doc.skills` & `doc.deleted` and ignores `doc.sharedPurged`:
+        const oldDeviceDeletedSet = new Set((objStoreDoc.deleted || []).map(d => d.id || d.idHash));
+        assert.equal(oldDeviceDeletedSet.has("shared_name_skill"), false);
+        assert.equal(oldDeviceDeletedSet.has(sharedNameHash), false);
+        // Simulate legacy v1.1.6 Space doc carrying `deleted: [{ idHash, at, scope: "remote" }]`: v1.1.7 migrates it out of `deleted` into `sharedPurged`!
+        const migratedLegacyScoped = model.normalizeSpaceDocument({
+            version: 1,
+            updatedAt: 5000,
+            deviceId: "dev-v116",
+            deleted: [{ idHash: sharedNameHash, at: 5500, scope: "remote" }],
+            skills: [],
+        });
+        assert.equal(migratedLegacyScoped.deleted.length, 0, "Legacy v1.1.6 scoped remote delete must be moved out of global `deleted`");
+        assert.equal(migratedLegacyScoped.sharedPurged.length, 1);
+        assert.equal(migratedLegacyScoped.sharedPurged[0].idHash, sharedNameHash);
+
+        // --- Part 5 (Finding #5): Shell-quoted/escaped curl options, binaries, cookie values, and -H Cookie headers ---
+        const shellCurlCases = [
+            ['curl "-b" "a=<placeholder>; xs=sh_ck_1" https://api.example.com', "sh_ck_1"],
+            ["curl '-b' 'xs=sh_ck_2' https://api.example.com", "sh_ck_2"],
+            ['curl -\\b "xs=sh_ck_3" https://api.example.com', "sh_ck_3"],
+            ['curl -""b "xs=sh_ck_4" https://api.example.com', "sh_ck_4"],
+            ['curl "-sLb" "a=<placeholder>; xs=sh_ck_5" https://api.example.com', "sh_ck_5"],
+            ['curl "-bsid=sh_ck_6" https://api.example.com', "sh_ck_6"],
+            ['curl "--cookie" "xs=sh_ck_7" https://api.example.com', "sh_ck_7"],
+            ["curl --'cookie'='a=<placeholder>; xs=sh_ck_8' https://api.example.com", "sh_ck_8"],
+            ["curl -b a=<placeholder>';'xs=sh_ck_9 https://api.example.com", "sh_ck_9"],
+            ["curl -b $'a=<placeholder>; xs=sh_ck_10' https://api.example.com", "sh_ck_10"],
+            ["curl -b $'a=<placeholder>\\x3b xs=sh_ck_11' https://api.example.com", "sh_ck_11"],
+            ["curl $'\\x2db' $'xs=sh_ck_12' https://api.example.com", "sh_ck_12"],
+            ["curl -b a=<placeholder>\\;xs=sh_ck_13 https://api.example.com", "sh_ck_13"],
+            ['\\curl -b "xs=sh_ck_14" https://api.example.com', "sh_ck_14"],
+            ['c"u"rl -b "xs=sh_ck_15" https://api.example.com', "sh_ck_15"],
+            ["/usr/bin/'curl' \"-b\" \"xs=sh_ck_16\" https://api.example.com", "sh_ck_16"],
+            ["sh -c 'curl \"-b\" \"xs=sh_ck_17\" https://api.example.com'", "sh_ck_17"],
+            ['{"cmd": "curl \\"-b\\" \\"a=<placeholder>; xs=sh_ck_18\\" https://api.example.com"}', "sh_ck_18"],
+            ['{"cmd":"curl -b \\"xs=sh_ck_19\\" https://api.example.com"}', "sh_ck_19"],
+            ["curl '-H' 'Cook''ie: a=<placeholder>; xs=sh_ck_20' https://api.example.com", "sh_ck_20"],
+            ["curl -H $'Cookie: a=<placeholder>\\x3b xs=sh_ck_21' https://api.example.com", "sh_ck_21"],
+            ['curl --"header" "Cookie: xs=sh_ck_22" https://api.example.com', "sh_ck_22"],
+            ['curl "-b""xs=sh_ck_23" https://api.example.com', "sh_ck_23"],
+            ['cu\\\nrl -\\\nb "a=<placeholder>; xs=sh_ck_24" https://api.example.com', "sh_ck_24"],
+        ];
+        for (const [cmd, secret] of shellCurlCases) {
+            assert.ok(lint.scanSecrets(cmd).length > 0, `scanSecrets MUST block shell-quoted/escaped curl cookie: ${cmd}`);
+            const redacted = lint.redactSecrets(cmd);
+            assertNoLeaks(redacted, [secret], cmd);
+            const transcript = context.buildTranscript([{ sender: "user", content: cmd, timestamp: 1000 }], 6000);
+            assert.ok(!transcript.includes(secret), `buildTranscript leaked shell curl cookie (${secret}): ${transcript}`);
+            const evParams = traces.summarizeParams({ cmd });
+            assert.ok(!evParams.includes(secret), `summarizeParams leaked shell curl cookie (${secret}): ${evParams}`);
+        }
+        // Safe shell-quoted placeholders and non-curl commands must still pass cleanly
+        assert.deepEqual(lint.scanSecrets('curl "-b" "a=<placeholder>; b=<你的 cookie>" https://api.example.com'), []);
+        assert.deepEqual(lint.scanSecrets("curl '-H' 'Cookie: a=<placeholder>' https://api.example.com"), []);
+        assert.deepEqual(lint.scanSecrets("git checkout '-b' feature/shell-test"), []);
+
+        // --- Part 6 (Finding #6): Queue-time chat message cutoff bounds BOTH transcript generation AND subagent paging ---
+        const chatMessages = [
+            { id: "m1", sender: "user", content: "TURN1_USER_Q1", timestamp: 1001 },
+            { id: "m2", sender: "assistant", content: "TURN1_AI_A1", timestamp: 1002 },
+            { id: "m3", sender: "user", content: "TURN1_USER_Q2", timestamp: 1003 },
+            { id: "m4", sender: "assistant", content: "TURN1_AI_A2", timestamp: 1004 },
+            { id: "m5", sender: "user", content: "TURN1_USER_Q3", timestamp: 1005 },
+            { id: "m6", sender: "assistant", content: "TURN1_AI_FINAL", timestamp: 1006 },
+        ];
+        const spawnedTasks = [];
+        let activeChat = "";
+        const persisted6 = new Map();
+        persisted6.set("state", { version: 1, deviceId: "dev-cutoff", ignoreChatIds: [], jobs: [] });
+        persisted6.set("library", { version: 3, skills: [] });
+        try {
+            globalThis.getChatId = () => activeChat;
+            globalThis.getToolExecutionContext = () => ({ chatId: activeChat });
+            globalThis.ToolPkg = {
+                getLocalDataDir: () => "/local",
+                getSpaceDataDir: () => "",
+                callDependency: async (_dep, _fn, payload) => {
+                    if (payload?.action === "spawn") {
+                        spawnedTasks.push(payload);
+                        return { id: `agent-${spawnedTasks.length}`, chatId: `review-chat-${spawnedTasks.length}` };
+                    }
+                    if (payload?.action === "list")
+                        return { agents: spawnedTasks.map((_t, idx) => ({ id: `agent-${idx + 1}`, status: "running" })) };
+                    return { ok: true };
+                },
+            };
+            globalThis.Tools = {
+                Storage: {
+                    dataStore: {
+                        open: async () => ({
+                            data: async () => ({ get: k => (persisted6.has(k) ? JSON.parse(JSON.stringify(persisted6.get(k))) : undefined) }),
+                            edit: async fn => fn({ set: (k, v) => persisted6.set(k, JSON.parse(JSON.stringify(v))) }),
+                        }),
+                    },
+                },
+                SoftwareSettings: {
+                    readEnvironmentVariable: async (_owner, name) => {
+                        if (name === "SKILL_DISTILLER_DELAY_MINUTES")
+                            return { exists: true, value: "0" };
+                        if (name === "SKILL_DISTILLER_MIN_TOOL_CALLS")
+                            return { exists: true, value: "1" };
+                        if (name === "SKILL_DISTILLER_MIN_ROUNDS")
+                            return { exists: true, value: "1" };
+                        return { exists: false };
+                    },
+                },
+                System: { getDeviceInfo: async () => ({ androidVersion: "14", deviceId: "dev-cutoff" }), sendNotification: async () => {}, toast: async () => {} },
+                Chat: {
+                    listAll: async () => ({ chats: [{ id: "chat-cutoff", title: "测试截断会话", messageCount: chatMessages.length }] }),
+                    getMessages: async (_chatId, opts) => {
+                        const n = opts && typeof opts.limit === "number" && opts.limit > 0 ? opts.limit : 100;
+                        // Simulate Operit2 desc order (latest N messages)
+                        return { messages: chatMessages.slice(-n).reverse(), total: chatMessages.length };
+                    },
+                },
+            };
+            service.resetForTests();
+
+            // 6a. Trigger auto-review at the end of Turn 1 (6 messages: m1..m6)
+            await service.onRuntimeEvent({ chatId: "chat-cutoff", isActive: true, state: "running" });
+            await service.recordToolLifecycle({ chatId: "chat-cutoff", phase: "start", toolName: "write_file", params: { path: "a.txt" } });
+            await service.onRuntimeEvent({
+                chatId: "chat-cutoff",
+                isActive: false,
+                state: "completed",
+                currentRound: 2,
+                currentTurnToolInvocationCount: 2,
+                taskTitle: "测试截断会话",
+            });
+
+            // 6b. BEFORE tick() dispatches, user sends Turn 2 messages (m7..m8)!
+            chatMessages.push(
+                { id: "m7", sender: "user", content: "TURN2_LEAK_USER_MESSAGE", timestamp: 2001 },
+                { id: "m8", sender: "assistant", content: "TURN2_LEAK_AI_REPLY", timestamp: 2002 }
+            );
+            // Dispatch Turn 1 review job -> transcript MUST stop at m6 and contain ZERO Turn 2 messages!
+            await service.tick();
+            assert.equal(spawnedTasks.length, 1, "Turn 1 review subagent should have been spawned");
+            assert.ok(spawnedTasks[0].task.includes("TURN1_AI_FINAL"), "Transcript must include Turn 1 messages up to cutoff");
+            assert.ok(!spawnedTasks[0].task.includes("TURN2_LEAK_USER_MESSAGE"), "Transcript MUST NOT leak Turn 2 user message sent while waiting");
+            assert.ok(!spawnedTasks[0].task.includes("TURN2_LEAK_AI_REPLY"), "Transcript MUST NOT leak Turn 2 AI reply sent while waiting");
+
+            // 6c. WHILE Turn 1 subagent is running, user sends Turn 3 messages (m9..m10)!
+            chatMessages.push(
+                { id: "m9", sender: "user", content: "TURN3_LEAK_WHILE_RUNNING", timestamp: 3001 },
+                { id: "m10", sender: "assistant", content: "TURN3_LEAK_AI_WHILE_RUNNING", timestamp: 3002 }
+            );
+            activeChat = "review-chat-1";
+            const page0 = await tools.distilled_chat_page({ page: 0, limit: 5 });
+            const page1 = await tools.distilled_chat_page({ page: 1, limit: 5 });
+            assert.equal(page0.ok, true);
+            assert.equal(page1.ok, true);
+            assert.equal(page0.messages, 5, "Page 0 should return newest 5 messages up to cutoff (m2..m6)");
+            assert.equal(page0.hasOlder, true);
+            assert.equal(page1.messages, 1, "Page 1 should return remaining oldest 1 message up to cutoff (m1)");
+            assert.equal(page1.hasOlder, false);
+            assert.ok(page0.text.includes("TURN1_AI_FINAL"));
+            assert.ok(page1.text.includes("TURN1_USER_Q1"));
+            assert.ok(!page0.text.includes("TURN2_LEAK") && !page0.text.includes("TURN3_LEAK"), "Page 0 MUST NOT leak messages after cutoff");
+            assert.ok(!page1.text.includes("TURN2_LEAK") && !page1.text.includes("TURN3_LEAK"), "Page 1 MUST NOT leak messages after cutoff");
+
+            // 6d. Manual queue (`skill_distill_now`) also captures cutoff at queue time (when latest message is user's trigger)
+            chatMessages.push({ id: "m11", sender: "user", content: "把刚才的做法总结成技能", timestamp: 4001 });
+            activeChat = "chat-cutoff";
+            // Finish first subagent so manual job can spawn cleanly
+            globalThis.ToolPkg.callDependency = async (_dep, _fn, payload) => {
+                if (payload?.action === "spawn") {
+                    spawnedTasks.push(payload);
+                    return { id: `agent-${spawnedTasks.length}`, chatId: `review-chat-${spawnedTasks.length}` };
+                }
+                if (payload?.action === "list")
+                    return { agents: [{ id: "agent-1", status: "completed", response: "无新技能" }] };
+                return { ok: true };
+            };
+            await service.tick();
+            const manualRes = await service.queueManual("chat-cutoff", "手动复盘截断");
+            assert.equal(manualRes.queued, true);
+            // User immediately chats Turn 4 BEFORE manual job is dispatched
+            chatMessages.push(
+                { id: "m12", sender: "user", content: "TURN4_AFTER_MANUAL_QUEUE", timestamp: 5001 },
+                { id: "m13", sender: "assistant", content: "TURN4_AI_AFTER_MANUAL_QUEUE", timestamp: 5002 }
+            );
+            await service.tick();
+            assert.equal(spawnedTasks.length, 2, "Manual review subagent should have been spawned");
+            assert.ok(spawnedTasks[1].task.includes("TURN3_LEAK_AI_WHILE_RUNNING"));
+            assert.ok(!spawnedTasks[1].task.includes("TURN4_AFTER_MANUAL_QUEUE"), "Manual review transcript MUST NOT leak messages sent after queueManual");
+            assert.ok(!spawnedTasks[1].task.includes("TURN4_AI_AFTER_MANUAL_QUEUE"));
+        }
+        finally {
+            delete globalThis.getChatId;
+            delete globalThis.getToolExecutionContext;
+        }
     }],
 ];

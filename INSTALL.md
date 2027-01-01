@@ -1,4 +1,4 @@
-# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.1.6
+# 安装说明 · Operit2 Skill Distiller（经验沉淀器）v1.1.7
 
 本文档同时面向 **人类用户** 与 **Operit2 AI 模型**。把本文件直接交给 Operit2 的 AI 并说「按这份安装说明帮我安装」，AI 即可按以下固定步骤自动完成插件与配套 Skill 的安装与验收。
 
@@ -18,7 +18,7 @@
 
 | 组件 | 文件名 | 下载地址（无本地文件时使用） | 必需 |
 | --- | --- | --- | --- |
-| 插件本体 | `skill_distiller-v1.1.6.toolpkg` | https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.1.6/skill_distiller-v1.1.6.toolpkg | **必需** |
+| 插件本体 | `skill_distiller-v1.1.7.toolpkg` | https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.1.7/skill_distiller-v1.1.7.toolpkg | **必需** |
 | 配套元技能 | `SKILL.md`（`skill_creator`） | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md | **必需** |
 | 官方子代理插件 | `com.operit.subagents ≥ 0.1.7` | Operit2 插件商店 / 包管理 | **必需** |
 | 每周整理工作流 | `skill-library-weekly-curator.json` | https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/workflows/skill-library-weekly-curator.json | 可选推荐 |
@@ -40,8 +40,8 @@
 ### 0.2 准备安装文件（已有本地文件可跳过）
 假设下载到 `/sdcard/Download/`（桌面/其他环境请替换为实际目录，下文记为 `<PKG_PATH>`、`<SKILL_PATH>`、`<WF_PATH>`）：
 ```bash
-curl -L -o /sdcard/Download/skill_distiller-v1.1.6.toolpkg \
-  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.1.6/skill_distiller-v1.1.6.toolpkg
+curl -L -o /sdcard/Download/skill_distiller-v1.1.7.toolpkg \
+  https://github.com/OMOX563/operit-skill-distiller/releases/download/v1.1.7/skill_distiller-v1.1.7.toolpkg
 curl -L -o /sdcard/Download/SKILL.md \
   https://raw.githubusercontent.com/OMOX563/operit-skill-distiller/main/SKILL.md
 # 可选：每周整理工作流
@@ -82,7 +82,7 @@ curl -L -o /sdcard/Download/skill-library-weekly-curator.json \
 
 ## 步骤 2：导入并启用插件 `com.operit2.skill_distiller`（必做）
 
-依次调用 `operit_editor`（把 `<PKG_PATH>` 替换为 `skill_distiller-v1.1.6.toolpkg` 实际路径）：
+依次调用 `operit_editor`（把 `<PKG_PATH>` 替换为 `skill_distiller-v1.1.7.toolpkg` 实际路径）：
 
 ```json
 { "args": ["package", "import", "<PKG_PATH>"] }

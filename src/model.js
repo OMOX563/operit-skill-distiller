@@ -52,6 +52,7 @@ exports.normalizeTombstoneMapValue = normalizeTombstoneMapValue;
 exports.setTombstone = setTombstone;
 exports.clearTombstone = clearTombstone;
 exports.serializeTombstoneEntries = serializeTombstoneEntries;
+exports.serializeSharedPurgeEntries = serializeSharedPurgeEntries;
 exports.lookupTombstone = lookupTombstone;
 exports.stripSkillUsage = stripSkillUsage;
 exports.buildSpaceDocument = buildSpaceDocument;
@@ -195,6 +196,33 @@ function isActiveStatus(status) {
 function activeJobCount(state) {
     return state.jobs.filter(job => isActiveStatus(job.status)).length;
 }
+function normalizeJobCutoff(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value))
+        return undefined;
+    const out = {};
+    if (typeof value.lastMessageId === "string" && value.lastMessageId.trim())
+        out.lastMessageId = truncateText(value.lastMessageId.trim(), 128);
+    else if (typeof value.lastMessageId === "number" && Number.isFinite(value.lastMessageId))
+        out.lastMessageId = String(value.lastMessageId);
+    if (typeof value.lastTimestamp === "number" && Number.isFinite(value.lastTimestamp) && value.lastTimestamp > 0)
+        out.lastTimestamp = Math.trunc(value.lastTimestamp);
+    if (Array.isArray(value.tailFingerprints)) {
+        const fps = value.tailFingerprints
+            .filter(item => typeof item === "string" && /^[0-9a-f]{8,64}$/i.test(item))
+            .slice(-5);
+        if (fps.length > 0)
+            out.tailFingerprints = fps;
+    }
+    if (typeof value.totalCount === "number" && Number.isFinite(value.totalCount) && value.totalCount >= 0)
+        out.totalCount = Math.trunc(value.totalCount);
+    if (typeof value.hadMessages === "boolean")
+        out.hadMessages = value.hadMessages;
+    if (typeof value.queuedAt === "number" && Number.isFinite(value.queuedAt) && value.queuedAt > 0)
+        out.queuedAt = Math.trunc(value.queuedAt);
+    if (value.captureFailed === true)
+        out.captureFailed = true;
+    return Object.keys(out).length > 0 ? out : undefined;
+}
 /** Builds one pending job with a unique id. */
 function createJob(input) {
     const job = {
@@ -217,6 +245,9 @@ function createJob(input) {
         if (used.length > 0)
             job.usedSkills = used;
     }
+    const cutoff = normalizeJobCutoff(input.cutoff);
+    if (cutoff)
+        job.cutoff = cutoff;
     return job;
 }
 const SKILL_OUTCOME_ACTIONS = ["created", "updated", "unchanged", "archived"];
@@ -295,6 +326,9 @@ function normalizeJob(value) {
     }
     if (typeof item.evidence === "string" && item.evidence)
         job.evidence = truncateText(item.evidence, exports.MAX_EVIDENCE_CHARS);
+    const cutoff = normalizeJobCutoff(item.cutoff);
+    if (cutoff)
+        job.cutoff = cutoff;
     if (typeof item.error === "string" && item.error)
         job.error = item.error;
     if (typeof item.result === "string" && item.result)
@@ -337,38 +371,48 @@ function normalizeState(value) {
     if (typeof input.deviceId === "string" && input.deviceId.trim()) {
         state.deviceId = truncateText(input.deviceId.trim(), 64);
     }
-    if (Array.isArray(input.pendingTombstones)) {
-        const list = [];
-        const seen = new Set();
-        for (const item of input.pendingTombstones) {
-            if (item === null || typeof item !== "object" || Array.isArray(item))
-                continue;
-            const at = typeof item.at === "number" && Number.isFinite(item.at) ? Math.max(0, item.at) : 0;
-            if (at <= 0)
-                continue;
-            const scope = item.scope === "remote" ? "remote" : "all";
-            const idHash = typeof item.idHash === "string" ? item.idHash.trim() : "";
-            const id = typeof item.id === "string" ? item.id.trim() : "";
-            if (isTombstoneHash(idHash)) {
-                const dedupKey = `${idHash}|${scope}`;
-                if (seen.has(dedupKey))
-                    continue;
-                seen.add(dedupKey);
-                list.push(scope === "remote" ? { idHash, at, scope: "remote" } : { idHash, at });
-            }
-            else if (isValidSkillId(id)) {
-                const dedupKey = `${id}|${scope}`;
-                if (seen.has(dedupKey))
-                    continue;
-                seen.add(dedupKey);
-                list.push(scope === "remote" ? { id, at, scope: "remote" } : { id, at });
-            }
-            if (list.length >= exports.MAX_SPACE_TOMBSTONES)
-                break;
+    const pendingGlobal = [];
+    const seenGlobal = new Set();
+    const pendingShared = [];
+    const seenShared = new Set();
+    const addPendingRecord = (item, forceRemote) => {
+        if (item === null || typeof item !== "object" || Array.isArray(item))
+            return;
+        const at = typeof item.at === "number" && Number.isFinite(item.at) ? Math.max(0, item.at) : 0;
+        if (at <= 0)
+            return;
+        const isRemote = forceRemote || item.scope === "remote";
+        const idHash = typeof item.idHash === "string" ? item.idHash.trim() : "";
+        const id = typeof item.id === "string" ? item.id.trim() : "";
+        const key = isTombstoneHash(idHash) ? idHash : (isValidSkillId(id) ? id : "");
+        if (!key)
+            return;
+        const entry = isTombstoneHash(key) ? { idHash: key, at } : { id: key, at };
+        if (isRemote) {
+            if (seenShared.has(key) || pendingShared.length >= exports.MAX_SPACE_TOMBSTONES)
+                return;
+            seenShared.add(key);
+            pendingShared.push(entry);
         }
-        if (list.length > 0)
-            state.pendingTombstones = list;
+        else {
+            if (seenGlobal.has(key) || pendingGlobal.length >= exports.MAX_SPACE_TOMBSTONES)
+                return;
+            seenGlobal.add(key);
+            pendingGlobal.push(entry);
+        }
+    };
+    if (Array.isArray(input.pendingTombstones)) {
+        for (const item of input.pendingTombstones)
+            addPendingRecord(item, false);
     }
+    if (Array.isArray(input.pendingSharedPurges)) {
+        for (const item of input.pendingSharedPurges)
+            addPendingRecord(item, true);
+    }
+    if (pendingGlobal.length > 0)
+        state.pendingTombstones = pendingGlobal;
+    if (pendingShared.length > 0)
+        state.pendingSharedPurges = pendingShared;
     return state;
 }
 /** Finds an unfinished job that already owns the conversation. */
@@ -2390,6 +2434,7 @@ function sortTombstones(deleted) {
         || tombstoneEntryKey(left).localeCompare(tombstoneEntryKey(right))
         || (left.scope === "remote" ? 1 : 0) - (right.scope === "remote" ? 1 : 0));
 }
+/** Serializes ONLY global tombstones (`allAt`) for `doc.deleted` and `state.pendingTombstones`. */
 function serializeTombstoneEntries(tombstones, minAt = 0) {
     if (!tombstones)
         return [];
@@ -2397,12 +2442,28 @@ function serializeTombstoneEntries(tombstones, minAt = 0) {
     for (const [key, raw] of tombstones.entries()) {
         if (!isTombstoneHash(key) && !isValidSkillId(key))
             continue;
-        const { allAt, remoteAt } = normalizeTombstoneMapValue(raw);
+        const { allAt } = normalizeTombstoneMapValue(raw);
         if (allAt >= minAt && allAt > 0) {
             entries.push(isTombstoneHash(key) ? { idHash: key, at: allAt } : { id: key, at: allAt });
         }
+    }
+    return sortTombstones(entries).slice(0, exports.MAX_SPACE_TOMBSTONES);
+}
+/**
+ * Serializes ONLY shared-only removal records (`remoteAt > allAt`) into a dedicated
+ * top-level `sharedPurged` array that older plugin versions ignore (preventing old
+ * devices from mistakenly executing a shared-only removal as a local delete).
+ */
+function serializeSharedPurgeEntries(tombstones, minAt = 0) {
+    if (!tombstones)
+        return [];
+    const entries = [];
+    for (const [key, raw] of tombstones.entries()) {
+        if (!isTombstoneHash(key) && !isValidSkillId(key))
+            continue;
+        const { allAt, remoteAt } = normalizeTombstoneMapValue(raw);
         if (remoteAt >= minAt && remoteAt > allAt) {
-            entries.push(isTombstoneHash(key) ? { idHash: key, at: remoteAt, scope: "remote" } : { id: key, at: remoteAt, scope: "remote" });
+            entries.push(isTombstoneHash(key) ? { idHash: key, at: remoteAt } : { id: key, at: remoteAt });
         }
     }
     return sortTombstones(entries).slice(0, exports.MAX_SPACE_TOMBSTONES);
@@ -2411,6 +2472,7 @@ function serializeTombstoneEntries(tombstones, minAt = 0) {
 function buildSpaceDocument(library, tombstones, deviceId, now) {
     const cutoff = now - exports.SPACE_TOMBSTONE_TTL_MS;
     const deleted = serializeTombstoneEntries(tombstones, cutoff);
+    const sharedPurged = serializeSharedPurgeEntries(tombstones, cutoff);
     const skills = library.skills
         .filter(skill => {
             const remoteTomb = lookupTombstone(tombstones, skill.id, { scope: "remote" });
@@ -2418,16 +2480,25 @@ function buildSpaceDocument(library, tombstones, deviceId, now) {
         })
         .sort((left, right) => left.id.localeCompare(right.id))
         .map(stripSkillUsage);
-    return { version: exports.LIBRARY_SPACE_VERSION, updatedAt: now, deviceId: sanitizeTitle(deviceId).replace(/\s+/g, "_") || "device", deleted, skills };
+    const doc = {
+        version: exports.LIBRARY_SPACE_VERSION,
+        updatedAt: now,
+        deviceId: sanitizeTitle(deviceId).replace(/\s+/g, "_") || "device",
+        deleted,
+        skills,
+    };
+    if (sharedPurged.length > 0)
+        doc.sharedPurged = sharedPurged;
+    return doc;
 }
 /** Content signature used to decide whether the space file needs rewriting. */
 function spaceDocumentSignature(doc, minTombstoneAt = 0) {
-    const deleted = sortTombstones(doc.deleted)
+    const deleted = sortTombstones(Array.isArray(doc.deleted) ? doc.deleted : [])
         .filter(item => item.at >= minTombstoneAt)
-        .map(item => {
-            const base = isTombstoneHash(item.idHash) ? { idHash: item.idHash, at: item.at } : { id: item.id, at: item.at };
-            return item.scope === "remote" ? { ...base, scope: "remote" } : base;
-        });
+        .map(item => (isTombstoneHash(item.idHash) ? { idHash: item.idHash, at: item.at } : { id: item.id, at: item.at }));
+    const sharedPurged = sortTombstones(Array.isArray(doc.sharedPurged) ? doc.sharedPurged : [])
+        .filter(item => item.at >= minTombstoneAt)
+        .map(item => (isTombstoneHash(item.idHash) ? { idHash: item.idHash, at: item.at } : { id: item.id, at: item.at }));
     const skills = doc.skills
         .slice()
         .sort((left, right) => left.id.localeCompare(right.id))
@@ -2435,7 +2506,9 @@ function spaceDocumentSignature(doc, minTombstoneAt = 0) {
             ...skill,
             files: Array.isArray(skill.files) ? skill.files.slice().sort((a, b) => a.path.localeCompare(b.path)) : [],
         }));
-    return JSON.stringify({ deleted, skills });
+    return sharedPurged.length > 0
+        ? JSON.stringify({ deleted, sharedPurged, skills })
+        : JSON.stringify({ deleted, skills });
 }
 /** Validates a space document read from disk; returns null when unreadable/corrupt. */
 function normalizeSpaceDocument(value, options = {}) {
@@ -2457,6 +2530,7 @@ function normalizeSpaceDocument(value, options = {}) {
     }
     pruneHistoryBudget(library);
     const deleted = [];
+    const sharedPurged = [];
     const rawDeleted = Array.isArray(input.deleted) ? input.deleted : [];
     for (const item of rawDeleted) {
         if (item === null || typeof item !== "object")
@@ -2465,22 +2539,43 @@ function normalizeSpaceDocument(value, options = {}) {
         if (typeof record.at !== "number" || !Number.isFinite(record.at))
             continue;
         const at = Math.max(0, record.at);
-        const scope = record.scope === "remote" ? "remote" : undefined;
-        if (isTombstoneHash(record.idHash)) {
-            deleted.push(scope ? { idHash: record.idHash, at, scope } : { idHash: record.idHash, at });
-        }
-        else if (isValidSkillId(record.id)) {
-            deleted.push(scope ? { id: record.id, at, scope } : { id: record.id, at });
-        }
+        const entry = isTombstoneHash(record.idHash)
+            ? { idHash: record.idHash, at }
+            : (isValidSkillId(record.id) ? { id: record.id, at } : null);
+        if (!entry)
+            continue;
+        // Migrate any legacy v1.1.6 `scope: "remote"` record out of `deleted` into `sharedPurged`
+        // so older devices never mistake it for a global tombstone.
+        if (record.scope === "remote")
+            sharedPurged.push(entry);
+        else
+            deleted.push(entry);
+    }
+    const rawSharedPurged = Array.isArray(input.sharedPurged) ? input.sharedPurged : [];
+    for (const item of rawSharedPurged) {
+        if (item === null || typeof item !== "object")
+            continue;
+        const record = item;
+        if (typeof record.at !== "number" || !Number.isFinite(record.at))
+            continue;
+        const at = Math.max(0, record.at);
+        if (isTombstoneHash(record.idHash))
+            sharedPurged.push({ idHash: record.idHash, at });
+        else if (isValidSkillId(record.id))
+            sharedPurged.push({ id: record.id, at });
     }
     const skills = library.skills.map(stripSkillUsage);
-    return {
+    const out = {
         version: exports.LIBRARY_SPACE_VERSION,
         updatedAt: typeof input.updatedAt === "number" && Number.isFinite(input.updatedAt) ? input.updatedAt : 0,
         deviceId: typeof input.deviceId === "string" ? input.deviceId : "",
         deleted: sortTombstones(deleted).slice(0, exports.MAX_SPACE_TOMBSTONES),
         skills,
     };
+    const sortedShared = sortTombstones(sharedPurged).slice(0, exports.MAX_SPACE_TOMBSTONES);
+    if (sortedShared.length > 0)
+        out.sharedPurged = sortedShared;
+    return out;
 }
 /** Deterministic last-writer-wins ordering for two copies of one skill. */
 function compareSpaceSkill(left, right) {
@@ -2528,6 +2623,13 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones, opti
             const key = tombstoneEntryKey(item);
             if (key)
                 setTombstone(tombstones, key, item.at, item.scope === "remote" ? "remote" : "all");
+        }
+        if (Array.isArray(remote.sharedPurged)) {
+            for (const item of remote.sharedPurged) {
+                const key = tombstoneEntryKey(item);
+                if (key)
+                    setTombstone(tombstones, key, item.at, "remote");
+            }
         }
     }
     // Local tombstones not yet accepted by the shared file (offline delete / failed push)
@@ -2665,7 +2767,7 @@ function mergeSpaceLibrary(local, remote, deviceId, now, pendingTombstones, opti
         ? { version: exports.LIBRARY_VERSION, skills: capped.filter(skill => !localUnsafeIds.has(skill.id)) }
         : mergedLibrary;
     const nextDoc = buildSpaceDocument(spaceCandidateLibrary, tombstones, deviceId, now);
-    const emptyRemote = !remote && spaceCandidateLibrary.skills.length === 0 && nextDoc.deleted.length === 0;
+    const emptyRemote = !remote && spaceCandidateLibrary.skills.length === 0 && nextDoc.deleted.length === 0 && !(nextDoc.sharedPurged && nextDoc.sharedPurged.length > 0);
     // Ignore expired remote tombstones when checking spaceOutdated so clock skew near the
     // 30-day TTL boundary can never trigger a ping-pong rewrite loop between devices.
     const spaceOutdated = !emptyRemote && (!remote || spaceDocumentSignature(nextDoc, cutoff) !== spaceDocumentSignature(remote, cutoff));

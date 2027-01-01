@@ -211,9 +211,7 @@ function Screen(ctx) {
                 const label = result.displayId || displayLabel || "隔离技能";
                 const spaceText = result.alreadyRemoved
                     ? `共享副本「${label}」已被其他设备移除`
-                    : (result.replacedWithLocal
-                        ? `共享空间已用本机安全版本替换「${label}」`
-                        : `共享空间已移除「${label}」`);
+                    : `已仅移除共享空间副本「${label}」（各设备本机副本均已保留，发布本机版本请另行保存）`;
                 const localText = result.localSaved === false
                     ? `；但本机状态保存失败（${result.localError || "请刷新重试"}）`
                     : "，本机状态已保存";

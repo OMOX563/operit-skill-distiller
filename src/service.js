@@ -104,6 +104,7 @@ function queueManual(chatIdInput, delayMinutes) {
         const traceEntries = (0, traces_js_1.getTrace)(chatId);
         const evidence = (0, model_js_1.buildEvidence)(traceEntries);
         const counted = runtime_js_1.ctx.toolCounts.get(chatId) ?? 0;
+        const cutoff = await (0, scheduler_js_1.captureChatCutoff)(chatId, now);
         const job = (0, model_js_1.createJob)({
             chatId,
             title: "",
@@ -113,6 +114,7 @@ function queueManual(chatIdInput, delayMinutes) {
             manual: true,
             signal: "manual",
             usedSkills,
+            cutoff,
         });
         if (evidence)
             job.evidence = evidence;
@@ -226,7 +228,7 @@ function isVerifiedLibraryUi(meta) {
 }
 function libraryPurgeRemoteUnsafe(idHashInput) {
     return (0, runtime_js_1.serial)(async () => {
-        await (0, store_js_1.open)();
+        await (0, store_js_1.open)({ skipSpaceSync: true });
         return (0, sync_js_1.purgeRemoteUnsafeSkill)(idHashInput);
     });
 }

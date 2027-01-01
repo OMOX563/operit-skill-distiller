@@ -59,11 +59,16 @@ function syncPendingTombstonesToState(now) {
         return;
     migrateSensitiveTombstones(runtime_js_1.ctx.spaceTombstones);
     const cutoff = now - model_js_1.SPACE_TOMBSTONE_TTL_MS;
-    const list = (0, model_js_1.serializeTombstoneEntries)(runtime_js_1.ctx.spaceTombstones, cutoff);
-    if (list.length > 0)
-        runtime_js_1.ctx.state.pendingTombstones = list;
+    const globalList = (0, model_js_1.serializeTombstoneEntries)(runtime_js_1.ctx.spaceTombstones, cutoff);
+    if (globalList.length > 0)
+        runtime_js_1.ctx.state.pendingTombstones = globalList;
     else
         delete runtime_js_1.ctx.state.pendingTombstones;
+    const sharedList = (0, model_js_1.serializeSharedPurgeEntries)(runtime_js_1.ctx.spaceTombstones, cutoff);
+    if (sharedList.length > 0)
+        runtime_js_1.ctx.state.pendingSharedPurges = sharedList;
+    else
+        delete runtime_js_1.ctx.state.pendingSharedPurges;
 }
 async function persistStateTombstones(now) {
     if (!runtime_js_1.ctx.store || !runtime_js_1.ctx.state)
@@ -441,7 +446,7 @@ async function pushSpaceIfChanged(options = {}) {
         runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
     }
     const doc = (0, model_js_1.buildSpaceDocument)({ version: runtime_js_1.ctx.library.version, skills: spaceSkills }, runtime_js_1.ctx.spaceTombstones, runtime_js_1.ctx.state.deviceId || "device", now);
-    if (!runtime_js_1.ctx.lastKnownSpaceSkillIds && doc.skills.length === 0 && doc.deleted.length === 0)
+    if (!runtime_js_1.ctx.lastKnownSpaceSkillIds && doc.skills.length === 0 && doc.deleted.length === 0 && !(doc.sharedPurged && doc.sharedPurged.length > 0))
         return { ok: true, wrote: false, reason: "empty" };
     const signature = (0, model_js_1.spaceDocumentSignature)(doc, cutoff);
     if (signature === runtime_js_1.ctx.lastSpacePushedSig)
@@ -541,8 +546,172 @@ async function pushSpaceIfChanged(options = {}) {
     });
     return { ok: true, wrote: true, spaceSaved: true, localSaved, localError };
 }
+/**
+ * Best-effort cleanup of the legacy `<spaceDir>/skill-library.json` file right after
+ * migrating its contents into `Tools.Storage.objects` so stale copies do not remain behind.
+ */
+async function cleanupLegacySpaceFileOnMigration(dir) {
+    const legacyPath = `${dir}/${SPACE_FILE_NAME}`;
+    try {
+        const exists = typeof Tools.Files?.exists === "function" ? await Tools.Files.exists(legacyPath) : { exists: false };
+        if (!exists || !exists.exists)
+            return { ok: true, removed: true };
+        if (typeof Tools.Files?.deleteFile === "function") {
+            await Tools.Files.deleteFile(legacyPath);
+            const stillThere = typeof Tools.Files?.exists === "function" ? await Tools.Files.exists(legacyPath) : { exists: false };
+            if (!stillThere || !stillThere.exists) {
+                (0, logger_js_1.logInfo)("sync", "legacy-space-file-removed", { path: legacyPath });
+                return { ok: true, removed: true };
+            }
+        }
+        if (typeof Tools.Files?.apply === "function") {
+            await Tools.Files.apply(legacyPath, "delete");
+            const stillThere = typeof Tools.Files?.exists === "function" ? await Tools.Files.exists(legacyPath) : { exists: false };
+            if (!stillThere || !stillThere.exists) {
+                (0, logger_js_1.logInfo)("sync", "legacy-space-file-removed", { path: legacyPath, via: "apply" });
+                return { ok: true, removed: true };
+            }
+        }
+        return { ok: false, removed: false };
+    }
+    catch (error) {
+        (0, logger_js_1.logWarn)("sync", "legacy-space-file-cleanup-failed", { error: (0, model_js_1.errorText)(error) });
+        return { ok: false, removed: false, error: (0, model_js_1.errorText)(error) };
+    }
+}
+/**
+ * Ensures a purged target skill is ALSO cleared from any leftover legacy `<spaceDir>/skill-library.json`
+ * (using atomic edit/apply CAS or deleteFile when migrated, then verifying via re-read/exists).
+ * Never adds a global `deleted` tombstone to the legacy file (preserving old devices' local copies).
+ */
+async function clearTargetFromLegacySpaceFile(dir, targetId, targetIdHash, purgeAt) {
+    const legacyPath = `${dir}/${SPACE_FILE_NAME}`;
+    const hasExists = typeof Tools.Files?.exists === "function";
+    const hasRead = typeof Tools.Files?.read === "function";
+    const hasDelete = typeof Tools.Files?.deleteFile === "function";
+    const hasEdit = typeof Tools.Files?.edit === "function";
+    const hasApply = typeof Tools.Files?.apply === "function";
+    if (!hasExists && !hasRead)
+        return { ok: true, existed: false };
+    const MAX_LEGACY_ATTEMPTS = 5;
+    for (let attempt = 0; attempt < MAX_LEGACY_ATTEMPTS; attempt++) {
+        let exists = false;
+        try {
+            if (hasExists) {
+                const ex = await Tools.Files.exists(legacyPath);
+                exists = Boolean(ex && ex.exists);
+            }
+            else if (hasRead) {
+                const probe = await Tools.Files.read(legacyPath);
+                exists = Boolean(probe && typeof probe.content === "string" && probe.content.trim());
+            }
+        }
+        catch (error) {
+            const msg = (0, model_js_1.errorText)(error);
+            if (!hasExists && /\b(?:not found|no such file|enoent)\b|不存在|找不到/i.test(msg)) {
+                exists = false;
+            }
+            else {
+                return { ok: false, error: `检查旧共享文件失败：${msg}` };
+            }
+        }
+        if (!exists)
+            return { ok: true, existed: false };
+        if (!hasRead)
+            return { ok: false, error: "无法读取旧共享文件 skill-library.json 以确认原处副本是否已清除" };
+        let raw = "";
+        try {
+            const file = await Tools.Files.read(legacyPath);
+            raw = file && typeof file.content === "string" ? file.content : "";
+        }
+        catch (error) {
+            return { ok: false, error: `读取旧共享文件 skill-library.json 失败：${(0, model_js_1.errorText)(error)}` };
+        }
+        if (!raw.trim())
+            return { ok: true, existed: true, cleared: true };
+        let parsed = null;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            return { ok: false, error: "旧共享文件 skill-library.json 内容损坏，无法确认原处副本已清除" };
+        }
+        const normalized = (0, model_js_1.normalizeSpaceDocument)(parsed, { preserveAll: true });
+        if (!normalized)
+            return { ok: false, error: "旧共享文件 skill-library.json 格式异常，无法确认原处副本已清除" };
+        const hasTarget = normalized.skills.some(skill => skill.id === targetId);
+        if (!hasTarget)
+            return { ok: true, existed: true, cleared: true };
+        // Prefer atomic CAS replace removing ONLY the target skill (and recording `sharedPurged`
+        // — never a global `deleted` entry — so other skills and older devices' local copies stay safe).
+        if (hasEdit || hasApply) {
+            const nextSkills = normalized.skills.filter(skill => skill.id !== targetId);
+            const nextShared = Array.isArray(normalized.sharedPurged)
+                ? normalized.sharedPurged.filter(item => item.idHash !== targetIdHash && item.id !== targetId)
+                : [];
+            nextShared.push({ idHash: targetIdHash, at: purgeAt });
+            const nextLegacyDoc = {
+                version: normalized.version,
+                updatedAt: Math.max(Date.now(), normalized.updatedAt + 1),
+                deviceId: runtime_js_1.ctx.state?.deviceId || normalized.deviceId || "device",
+                deleted: normalized.deleted,
+                sharedPurged: nextShared,
+                skills: nextSkills,
+            };
+            const nextSerialized = JSON.stringify(nextLegacyDoc);
+            try {
+                const res = hasEdit
+                    ? await Tools.Files.edit(legacyPath, raw, nextSerialized)
+                    : await Tools.Files.apply(legacyPath, "replace", raw, nextSerialized);
+                const opFailed = Boolean((res && res.operation && res.operation.successful === false) || (res && res.successful === false));
+                if (opFailed) {
+                    const details = String((res.operation && res.operation.details) || res.details || res.message || "");
+                    if (isConflictErrorText(details))
+                        continue;
+                    return { ok: false, error: `清除旧共享文件副本失败：${details || "原子替换失败"}` };
+                }
+            }
+            catch (error) {
+                if (isConflictError(error))
+                    continue;
+                return { ok: false, error: `清除旧共享文件副本失败：${(0, model_js_1.errorText)(error)}` };
+            }
+        }
+        else if (hasDelete) {
+            try {
+                await Tools.Files.deleteFile(legacyPath);
+            }
+            catch (error) {
+                return { ok: false, error: `删除旧共享文件失败：${(0, model_js_1.errorText)(error)}` };
+            }
+        }
+        else {
+            return { ok: false, error: "旧共享文件 skill-library.json 中仍存在该副本，且缺少原子清除或删除接口" };
+        }
+        // Mandatory post-check: verify the target copy is genuinely gone from the legacy file before returning ok.
+        try {
+            if (hasExists) {
+                const exAfter = await Tools.Files.exists(legacyPath);
+                if (!exAfter || !exAfter.exists)
+                    return { ok: true, existed: true, cleared: true };
+            }
+            const verifyFile = await Tools.Files.read(legacyPath);
+            const verifyRaw = verifyFile && typeof verifyFile.content === "string" ? verifyFile.content : "";
+            if (!verifyRaw.trim())
+                return { ok: true, existed: true, cleared: true };
+            const verifyDoc = (0, model_js_1.normalizeSpaceDocument)(JSON.parse(verifyRaw), { preserveAll: true });
+            if (verifyDoc && !verifyDoc.skills.some(skill => skill.id === targetId))
+                return { ok: true, existed: true, cleared: true };
+            return { ok: false, error: "校验失败：旧共享文件 skill-library.json 中仍存在该副本" };
+        }
+        catch (error) {
+            return { ok: false, error: `校验旧共享文件清除结果失败：${(0, model_js_1.errorText)(error)}` };
+        }
+    }
+    return { ok: false, error: "旧共享文件持续发生并发冲突，未能确认原处副本已清除" };
+}
 /** Merges the local library with the shared Space document and persists changes. */
-async function runSpaceSync() {
+async function runSpaceSync(options = {}) {
     const dir = spaceDirPath();
     if (!dir || !runtime_js_1.ctx.library || !runtime_js_1.ctx.state)
         return;
@@ -559,11 +728,11 @@ async function runSpaceSync() {
     let rawRemoteIds = null;
     let remoteScrubbed = false;
     let legacySeed = false;
+    let parsed = null;
     let observedSpaceExists = false;
     let observedSpaceRaw = null;
     let observedSpaceVersion = null;
     try {
-        let parsed = null;
         let raw = null;
         let fileExists = false;
         if (useObjects) {
@@ -681,20 +850,39 @@ async function runSpaceSync() {
     runtime_js_1.ctx.lastSpaceRawSnapshot = { exists: observedSpaceExists, raw: observedSpaceRaw };
     // Detect legacy plaintext sensitive tombstones in the remote document so they are migrated to SHA-256 hashes before writeback.
     let remoteHadSensitiveTombstone = false;
+    let remoteHadLegacyScopedDelete = false;
     const prelimTombstones = cloneTombstoneMap(runtime_js_1.ctx.spaceTombstones);
     if (remote) {
+        if (parsed !== null && typeof parsed === "object" && Array.isArray(parsed.deleted)
+            && parsed.deleted.some(item => item && typeof item === "object" && item.scope === "remote")) {
+            remoteHadLegacyScopedDelete = true;
+        }
         for (const item of remote.deleted) {
-            const scope = item.scope === "remote" ? "remote" : "all";
             if (typeof item.id === "string" && (0, lint_js_1.isSensitiveSkillId)(item.id)) {
                 remoteHadSensitiveTombstone = true;
                 const hashed = (0, model_js_1.tombstoneHashFor)(item.id);
-                (0, model_js_1.setTombstone)(prelimTombstones, hashed, item.at, scope);
+                (0, model_js_1.setTombstone)(prelimTombstones, hashed, item.at, "all");
             }
             else if ((0, model_js_1.isTombstoneHash)(item.idHash)) {
-                (0, model_js_1.setTombstone)(prelimTombstones, item.idHash, item.at, scope);
+                (0, model_js_1.setTombstone)(prelimTombstones, item.idHash, item.at, "all");
             }
             else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id)) {
-                (0, model_js_1.setTombstone)(prelimTombstones, item.id, item.at, scope);
+                (0, model_js_1.setTombstone)(prelimTombstones, item.id, item.at, "all");
+            }
+        }
+        if (Array.isArray(remote.sharedPurged)) {
+            for (const item of remote.sharedPurged) {
+                if (typeof item.id === "string" && (0, lint_js_1.isSensitiveSkillId)(item.id)) {
+                    remoteHadSensitiveTombstone = true;
+                    const hashed = (0, model_js_1.tombstoneHashFor)(item.id);
+                    (0, model_js_1.setTombstone)(prelimTombstones, hashed, item.at, "remote");
+                }
+                else if ((0, model_js_1.isTombstoneHash)(item.idHash)) {
+                    (0, model_js_1.setTombstone)(prelimTombstones, item.idHash, item.at, "remote");
+                }
+                else if (typeof item.id === "string" && (0, model_js_1.isValidSkillId)(item.id)) {
+                    (0, model_js_1.setTombstone)(prelimTombstones, item.id, item.at, "remote");
+                }
             }
         }
     }
@@ -796,7 +984,7 @@ async function runSpaceSync() {
     runtime_js_1.ctx.spaceOverflowPaused = false;
     runtime_js_1.ctx.spaceOverflowInfo = null;
     runtime_js_1.ctx.spaceOverflowNotified = false;
-    const needRewriteRemote = remoteScrubbed || remoteHadSensitiveTombstone || tombstonesMigrated || remoteUnsafeTombstoned || legacySeed;
+    const needRewriteRemote = remoteScrubbed || remoteHadSensitiveTombstone || remoteHadLegacyScopedDelete || tombstonesMigrated || remoteUnsafeTombstoned || legacySeed;
     runtime_js_1.ctx.lastSpacePushedSig = remote && !needRewriteRemote ? (0, model_js_1.spaceDocumentSignature)(remote, cutoff) : null;
     if (merged.localChanged) {
         runtime_js_1.ctx.library = merged.library;
@@ -816,29 +1004,44 @@ async function runSpaceSync() {
     else
         runtime_js_1.ctx.spaceUnsafeNotifiedKey = "";
     await persistStateTombstones(now);
-    if (merged.spaceOutdated || needRewriteRemote)
-        await pushSpaceIfChanged({ auto: true });
+    if (!options.skipPush && (merged.spaceOutdated || needRewriteRemote)) {
+        const pushRes = await pushSpaceIfChanged({
+            auto: true,
+            ...(legacySeed && useObjects ? { requireAtomic: true, expectedVersion: null } : {}),
+        });
+        if (legacySeed && useObjects && pushRes && pushRes.spaceSaved === true) {
+            await cleanupLegacySpaceFileOnMigration(dir);
+        }
+    }
     runtime_js_1.ctx.lastSpaceSyncAt = now;
 }
 /**
- * Removes (or replaces with a verified clean local copy) a remote quarantined skill
- * from the shared Space document after explicit user confirmation in the verified UI.
- * - Uses a shared-only removal record (`scope: "remote"`) so unconfirmed local copies
- *   on this or other devices are NEVER deleted by subsequent syncs.
- * - Performs an atomic version-checked write on the shared backend (`Tools.Storage.objects`
- *   `expectedVersion` CAS, or single-call `Tools.Files.edit`/`apply`/`create` CAS) and
- *   re-reads + re-merges on version conflict (up to 5 attempts).
- * - Never persists the removal record locally until the shared write is confirmed succeeded.
+ * Removes ONLY the shared quarantined copy from the shared Space backend after explicit
+ * user confirmation in the verified UI.
+ * - Never auto-publishes this device's local copy (publishing a local version is a separate
+ *   explicit action so other devices' local copies are never replaced).
+ * - Uses `sharedPurged` (a separate top-level array ignored by older plugin versions) so
+ *   unconfirmed local copies on BOTH new and old devices remain untouched.
+ * - Skips non-atomic auto-push inside `runSpaceSync({ skipPush: true })` so EVERY shared
+ *   write during the purge flow uses atomic server-side version CAS with conflict retry.
+ * - When running on `Tools.Storage.objects`, also verifies that any leftover legacy
+ *   `skill-library.json` no longer holds the purged copy before reporting success.
+ * - Never persists the removal record locally until shared removal is verified succeeded.
  */
 async function purgeRemoteUnsafeSkill(idHashInput) {
     const idHash = typeof idHashInput === "string" ? idHashInput.trim() : "";
     if (!(0, model_js_1.isTombstoneHash)(idHash))
         return { ok: false, spaceSaved: false, localSaved: false, error: "缺少有效的隔离项标识" };
+    const dir = spaceDirPath();
+    if (!dir)
+        return { ok: false, spaceSaved: false, localSaved: false, error: "共享空间目录不可用" };
+    const useObjects = hasObjectStoreBackend();
     const MAX_PURGE_ATTEMPTS = 5;
     let lastDisplayId = "";
     for (let attempt = 0; attempt < MAX_PURGE_ATTEMPTS; attempt++) {
-        // Re-read & merge the latest shared Space state before modifying so other devices' additions/edits are preserved.
-        await runSpaceSync();
+        // Read & merge latest shared Space WITHOUT any non-atomic auto-push so every shared
+        // write in the purge flow is atomically version-checked.
+        await runSpaceSync({ skipPush: true });
         if (runtime_js_1.ctx.spaceReadFailed)
             return { ok: false, spaceSaved: false, localSaved: false, error: "读取共享空间失败，未移除共享副本，请稍后重试" };
         if (runtime_js_1.ctx.spaceOverflowPaused)
@@ -868,30 +1071,35 @@ async function purgeRemoteUnsafeSkill(idHashInput) {
         const displayId = (0, lint_js_1.safeSkillLabel)(targetEntry.skill.id);
         lastDisplayId = displayId;
         const now = Date.now();
-        const minNextTs = Math.max(now, (typeof targetEntry.skill.updatedAt === "number" ? targetEntry.skill.updatedAt : 0) + 1);
-        const localMatch = runtime_js_1.ctx.library?.skills?.find(item => item.id === targetEntry.skill.id) ?? null;
-        const localCleanReplacement = localMatch && !(0, lint_js_1.inspectSkillSafety)(localMatch).unsafe ? localMatch : null;
+        const localSameSkill = runtime_js_1.ctx.library?.skills.find(skill => skill.id === targetEntry.skill.id);
+        const minNextTs = Math.max(now, (typeof targetEntry.skill.updatedAt === "number" ? targetEntry.skill.updatedAt : 0) + 1, (localSameSkill && typeof localSameSkill.updatedAt === "number" ? localSameSkill.updatedAt : 0) + 1);
         const expectedVersion = runtime_js_1.ctx.lastSpaceVersion;
         const expectedSnapshot = runtime_js_1.ctx.lastSpaceRawSnapshot
             ? { exists: runtime_js_1.ctx.lastSpaceRawSnapshot.exists, raw: runtime_js_1.ctx.lastSpaceRawSnapshot.raw }
             : null;
+        // If migrated to Objects storage and a legacy `skill-library.json` still exists with this
+        // copy, clear and verify the legacy file FIRST so we never report success while a stale
+        // copy survives in the old shared file.
+        if (useObjects) {
+            const legacyRes = await clearTargetFromLegacySpaceFile(dir, targetEntry.skill.id, targetEntry.idHash, minNextTs);
+            if (!legacyRes.ok) {
+                return {
+                    ok: false,
+                    spaceSaved: false,
+                    localSaved: false,
+                    error: legacyRes.error || "旧共享文件 skill-library.json 中仍存在该副本，未完成移除",
+                };
+            }
+        }
         // Snapshot in-memory state ONLY (never write to local storage before the shared write succeeds).
         const prevTombstones = cloneTombstoneMap(runtime_js_1.ctx.spaceTombstones);
         const prevRemoteUnsafe = new Map(runtime_js_1.ctx.remoteUnsafeSkills);
         const prevUnsafeSkills = runtime_js_1.ctx.spaceUnsafeSkills.slice();
         const prevLastSig = runtime_js_1.ctx.lastSpacePushedSig;
-        const prevLocalUpdatedAt = localCleanReplacement ? localCleanReplacement.updatedAt : 0;
         runtime_js_1.ctx.remoteUnsafeSkills.delete(targetEntry.skill.id);
-        if (localCleanReplacement) {
-            // User confirmed replacing the quarantined shared copy with the clean local version.
-            localCleanReplacement.updatedAt = Math.max(minNextTs, localCleanReplacement.updatedAt + 1);
-            (0, model_js_1.clearTombstone)(runtime_js_1.ctx.spaceTombstones, targetEntry.skill.id, "all");
-        }
-        else {
-            // Scope this removal record strictly to the SHARED copy (`scope: "remote"`) so
-            // unconfirmed local copies on this or other devices remain untouched on sync.
-            (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, targetEntry.idHash, minNextTs, "remote");
-        }
+        // Always scope removal strictly to the SHARED copy (`sharedPurged`, ignored by old versions)
+        // and NEVER auto-publish this device's local copy so every device preserves its own local content.
+        (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, targetEntry.idHash, minNextTs, "remote");
         runtime_js_1.ctx.lastSpacePushedSig = null;
         const pushRes = await pushSpaceIfChanged({
             requireAtomic: true,
@@ -905,8 +1113,6 @@ async function purgeRemoteUnsafeSkill(idHashInput) {
             runtime_js_1.ctx.remoteUnsafeSkills = prevRemoteUnsafe;
             runtime_js_1.ctx.spaceUnsafeSkills = prevUnsafeSkills;
             runtime_js_1.ctx.lastSpacePushedSig = prevLastSig;
-            if (localCleanReplacement)
-                localCleanReplacement.updatedAt = prevLocalUpdatedAt;
             (0, logger_js_1.logWarn)("sync", "purge-conflict-retry", { id: displayId, attempt: attempt + 1 });
             continue;
         }
@@ -917,8 +1123,6 @@ async function purgeRemoteUnsafeSkill(idHashInput) {
             runtime_js_1.ctx.remoteUnsafeSkills = prevRemoteUnsafe;
             runtime_js_1.ctx.spaceUnsafeSkills = prevUnsafeSkills;
             runtime_js_1.ctx.lastSpacePushedSig = prevLastSig;
-            if (localCleanReplacement)
-                localCleanReplacement.updatedAt = prevLocalUpdatedAt;
             return {
                 ok: false,
                 spaceSaved: false,
@@ -927,30 +1131,11 @@ async function purgeRemoteUnsafeSkill(idHashInput) {
                 error: pushRes?.error || "写入共享空间失败，未移除共享副本",
             };
         }
-        // Shared Space atomic write succeeded! `pushSpaceIfChanged` already persisted the
-        // removal record locally after confirming shared write success; persist local library
-        // update (if replacing with clean local copy) independently.
-        let localSaved = pushRes.localSaved !== false;
-        let localError = pushRes.localError;
-        if (localCleanReplacement && runtime_js_1.ctx.store && runtime_js_1.ctx.library) {
-            try {
-                const libJson = JSON.stringify(runtime_js_1.ctx.library);
-                await runtime_js_1.ctx.store.edit(preferences => {
-                    preferences.set("library", runtime_js_1.ctx.library);
-                });
-                runtime_js_1.ctx.lastSavedLibraryJson = libJson;
-            }
-            catch (err) {
-                localSaved = false;
-                const errMsg = (0, model_js_1.errorText)(err);
-                localError = localError ? `${localError}; ${errMsg}` : errMsg;
-                (0, logger_js_1.logWarn)("sync", "purge-local-save-failed", { id: displayId, error: errMsg });
-            }
-        }
+        const localSaved = pushRes.localSaved !== false;
+        const localError = pushRes.localError;
         (0, logger_js_1.logInfo)("sync", "remote-unsafe-purged", {
             id: displayId,
             idHash: targetEntry.idHash,
-            replacedWithLocal: Boolean(localCleanReplacement) || undefined,
             retries: attempt > 0 ? attempt : undefined,
             spaceSaved: true,
             localSaved,
@@ -959,7 +1144,7 @@ async function purgeRemoteUnsafeSkill(idHashInput) {
             ok: true,
             idHash: targetEntry.idHash,
             displayId,
-            replacedWithLocal: Boolean(localCleanReplacement),
+            replacedWithLocal: false,
             retries: attempt,
             spaceSaved: true,
             localSaved,

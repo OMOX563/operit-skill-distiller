@@ -546,254 +546,506 @@ function detectTokenQuoteWrapper(rawSlice) {
         return { open: rawSlice[0], close: rawSlice[rawSlice.length - 1], inner: rawSlice.slice(1, -1), quoted: true };
     return { open: "", close: "", inner: rawSlice, quoted: false };
 }
+function decodeAnsiCEscape(src, idx) {
+    if (idx >= src.length)
+        return { ch: "\\", next: idx };
+    const c = src[idx];
+    switch (c) {
+        case "n": return { ch: "\n", next: idx + 1 };
+        case "r": return { ch: "\r", next: idx + 1 };
+        case "t": return { ch: "\t", next: idx + 1 };
+        case "\\": return { ch: "\\", next: idx + 1 };
+        case "'": return { ch: "'", next: idx + 1 };
+        case '"': return { ch: '"', next: idx + 1 };
+        case "x": {
+            const hex = src.slice(idx + 1, idx + 3);
+            if (/^[0-9a-fA-F]{1,2}$/.test(hex))
+                return { ch: String.fromCharCode(parseInt(hex, 16)), next: idx + 1 + hex.length };
+            return { ch: "x", next: idx + 1 };
+        }
+        case "u": {
+            const hex = src.slice(idx + 1, idx + 5);
+            if (/^[0-9a-fA-F]{4}$/.test(hex))
+                return { ch: String.fromCharCode(parseInt(hex, 16)), next: idx + 5 };
+            return { ch: "u", next: idx + 1 };
+        }
+        default: {
+            if (c >= "0" && c <= "7") {
+                const oct = src.slice(idx, idx + 3).match(/^[0-7]{1,3}/)[0];
+                return { ch: String.fromCharCode(parseInt(oct, 8) & 0xff), next: idx + oct.length };
+            }
+            return { ch: c, next: idx + 1 };
+        }
+    }
+}
 /**
- * Linear-time O(n) parser for `curl` commands (bare `curl` / `curl.exe` as well as
- * absolute or relative path invocations like `/usr/bin/curl`, `./curl`, `../bin/curl`,
- * `~/bin/curl`, `C:\Windows\System32\curl.exe`, and quoted paths) that extracts EVERY
- * short-option `-b` (including repeated `-b ... -b ...`, bundled `-sLb`, attached
- * `-bsid=...`, `-b"..."`, `-b=...`, and `\` line continuations) as well as `-u` /
- * `--cookie` / `--user` arguments within the same command.
+ * Decodes one shell word according to POSIX quoting/escaping rules (concatenated
+ * `'...'`, `"..."`, `$'...'`, JSON-escaped `\"...\"` / `\'...\'`, and unquoted `\x`),
+ * while also producing a Windows-path-preserving variant (`winDecoded`) for binary
+ * path detection (e.g. `C:\Windows\System32\curl.exe`).
  */
-function findCurlOptionArgs(text) {
-    const results = [];
-    const curlRe = /curl(?:\.exe)?/gi;
-    const len = text.length;
-    let m = curlRe.exec(text);
-    while (m) {
-        const matchStart = m.index;
-        const matchEnd = matchStart + m[0].length;
-        const prev = matchStart > 0 ? text[matchStart - 1] : "";
-        // Reject embedded identifiers like `libcurl`, `my-curl`, `my_curl`, `foo.curl`.
-        if (prev && /[A-Za-z0-9_.-]/.test(prev)) {
-            m = curlRe.exec(text);
+function decodeShellWord(rawSlice) {
+    const wrap = detectTokenQuoteWrapper(rawSlice);
+    let out = "";
+    let winOut = "";
+    let hadQuotes = false;
+    let i = 0;
+    const n = rawSlice.length;
+    while (i < n) {
+        const ch = rawSlice[i];
+        // ANSI-C quoting: $'...'
+        if (ch === "$" && i + 1 < n && rawSlice[i + 1] === "'") {
+            hadQuotes = true;
+            i += 2;
+            while (i < n && rawSlice[i] !== "'") {
+                if (rawSlice[i] === "\\" && i + 1 < n) {
+                    const dec = decodeAnsiCEscape(rawSlice, i + 1);
+                    out += dec.ch;
+                    winOut += dec.ch;
+                    i = dec.next;
+                    continue;
+                }
+                out += rawSlice[i];
+                winOut += rawSlice[i];
+                i += 1;
+            }
+            if (i < n && rawSlice[i] === "'")
+                i += 1;
             continue;
         }
-        // Check if the binary itself is individually wrapped in quotes (e.g. `"/usr/bin/curl"`,
-        // `"C:\Program Files\curl\bin\curl.exe"`, or JSON-escaped `\"/usr/bin/curl\"`).
-        let binCloseQuote = "";
-        let binCloseEscaped = false;
-        let afterBinPos = matchEnd;
-        if (matchEnd + 1 < len && text[matchEnd] === "\\" && (text[matchEnd + 1] === '"' || text[matchEnd + 1] === "'")) {
-            binCloseQuote = text[matchEnd + 1];
-            binCloseEscaped = true;
-            afterBinPos = matchEnd + 2;
-        }
-        else if (matchEnd < len && (text[matchEnd] === '"' || text[matchEnd] === "'")) {
-            binCloseQuote = text[matchEnd];
-            afterBinPos = matchEnd + 1;
-        }
-        let cmdStart = matchStart;
-        let binWasQuoted = false;
-        if (binCloseQuote) {
-            let qPos = matchStart - 1;
-            let foundOpen = -1;
-            while (qPos >= 0 && text[qPos] !== "\n" && text[qPos] !== "\r") {
-                if (text[qPos] === binCloseQuote) {
-                    const bs = countPrecedingBackslashes(text, qPos);
-                    if (binCloseEscaped ? (bs % 2 === 1) : (bs % 2 === 0)) {
-                        foundOpen = binCloseEscaped ? qPos - 1 : qPos;
-                        break;
-                    }
+        // JSON-escaped quotes inside embedded strings: \"...\" or \'...\'
+        if (ch === "\\" && i + 1 < n && (rawSlice[i + 1] === '"' || rawSlice[i + 1] === "'")) {
+            const q = rawSlice[i + 1];
+            // Check whether a matching escaped closing quote exists in this word.
+            let closeAt = -1;
+            for (let j = i + 2; j < n; j++) {
+                if (rawSlice[j] === "\\" && j + 1 < n && rawSlice[j + 1] === q) {
+                    closeAt = j;
+                    break;
                 }
-                qPos -= 1;
-            }
-            if (foundOpen >= 0) {
-                cmdStart = foundOpen;
-                binWasQuoted = true;
-            }
-            else {
-                binCloseQuote = "";
-                binCloseEscaped = false;
-                afterBinPos = matchEnd;
-            }
-        }
-        if (!binWasQuoted) {
-            if (prev === "/" || prev === "\\") {
-                let p = matchStart - 1;
-                while (p > 0) {
-                    const c = text[p - 1];
-                    if (c === " " && p >= 2 && text[p - 2] === "\\") {
-                        p -= 2;
-                        continue;
-                    }
-                    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "|" || c === "&"
-                        || c === "(" || c === ")" || c === "`" || c === '"' || c === "'" || c === "<" || c === ">"
-                        || c === "," || c === "=") {
-                        break;
-                    }
-                    p -= 1;
+                if (rawSlice[j] === "\\" && j + 1 < n) {
+                    j += 1;
                 }
-                cmdStart = p;
             }
-            else {
-                cmdStart = matchStart;
-            }
-        }
-        // Require a command-token boundary immediately after `curl` / `curl.exe` (and optional closing quote).
-        // Skips directory segments like `/opt/curl/bin/foo` or `curl-config`.
-        if (afterBinPos < len) {
-            const nextCh = text[afterBinPos];
-            const isLineCont = nextCh === "\\" && (text[afterBinPos + 1] === "\n" || (text[afterBinPos + 1] === "\r" && text[afterBinPos + 2] === "\n"));
-            if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && !isLineCont) {
-                m = curlRe.exec(text);
+            if (closeAt >= 0) {
+                hadQuotes = true;
+                let k = i + 2;
+                while (k < closeAt) {
+                    if (rawSlice[k] === "\\" && k + 1 < closeAt) {
+                        const nxt = rawSlice[k + 1];
+                        if (nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "$" || nxt === "`") {
+                            out += nxt;
+                            winOut += nxt;
+                            k += 2;
+                            continue;
+                        }
+                    }
+                    out += rawSlice[k];
+                    winOut += rawSlice[k];
+                    k += 1;
+                }
+                i = closeAt + 2;
                 continue;
             }
         }
-        const rawCmdToken = text.slice(cmdStart, afterBinPos);
-        if (rawCmdToken.includes("://")) {
-            m = curlRe.exec(text);
-            continue;
-        }
-        const beforeCmd = cmdStart > 0 ? text[cmdStart - 1] : "";
-        if (beforeCmd && /[A-Za-z0-9_.-]/.test(beforeCmd)) {
-            m = curlRe.exec(text);
-            continue;
-        }
-        const stopAtBacktick = beforeCmd === "`";
-        const stopAtOuterQuote = (beforeCmd === '"' || beforeCmd === "'") && (!binWasQuoted || binCloseEscaped || beforeCmd !== binCloseQuote)
-            ? beforeCmd
-            : "";
-        const tokens = [];
-        let pos = afterBinPos;
-        while (pos < len) {
-            // Skip spaces/tabs and shell line continuations (`\` + newline).
-            while (pos < len) {
-                const c = text[pos];
-                if (c === " " || c === "\t") {
-                    pos += 1;
-                    continue;
-                }
-                if (c === "\\" && (text[pos + 1] === "\n" || (text[pos + 1] === "\r" && text[pos + 2] === "\n"))) {
-                    pos += text[pos + 1] === "\r" ? 3 : 2;
-                    continue;
-                }
-                break;
+        if (ch === "'") {
+            hadQuotes = true;
+            i += 1;
+            while (i < n && rawSlice[i] !== "'") {
+                out += rawSlice[i];
+                winOut += rawSlice[i];
+                i += 1;
             }
-            if (pos >= len)
-                break;
-            const c0 = text[pos];
-            if (c0 === "\n" || c0 === "\r" || c0 === ";" || c0 === "|" || c0 === "&" || c0 === ")"
-                || (stopAtBacktick && c0 === "`")
-                || (stopAtOuterQuote && c0 === stopAtOuterQuote))
-                break;
-            const tokStart = pos;
-            while (pos < len) {
-                const ch = text[pos];
-                if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&" || ch === ")"
-                    || (stopAtBacktick && ch === "`")
-                    || (stopAtOuterQuote && ch === stopAtOuterQuote))
-                    break;
-                if (ch === "\\" && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
-                    const q = text[pos + 1];
-                    pos += 2;
-                    while (pos < len && text[pos] !== "\n" && text[pos] !== "\r") {
-                        if (text[pos] === "\\" && text[pos + 1] === q) {
-                            pos += 2;
-                            break;
-                        }
-                        if (text[pos] === "\\" && pos + 1 < len) {
-                            pos += 2;
-                            continue;
-                        }
-                        pos += 1;
+            if (i < n && rawSlice[i] === "'")
+                i += 1;
+            continue;
+        }
+        if (ch === '"') {
+            hadQuotes = true;
+            i += 1;
+            while (i < n && rawSlice[i] !== '"') {
+                if (rawSlice[i] === "\\" && i + 1 < n) {
+                    const nxt = rawSlice[i + 1];
+                    if (nxt === "\n") {
+                        i += 2;
+                        continue;
                     }
-                    continue;
-                }
-                if (ch === '"' || ch === "'" || (!stopAtBacktick && ch === "`")) {
-                    const q = ch;
-                    pos += 1;
-                    while (pos < len && text[pos] !== "\n" && text[pos] !== "\r") {
-                        if (q === '"' && text[pos] === "\\" && pos + 1 < len) {
-                            pos += 2;
-                            continue;
-                        }
-                        if (text[pos] === q) {
-                            pos += 1;
-                            break;
-                        }
-                        pos += 1;
+                    if (nxt === "\r" && i + 2 < n && rawSlice[i + 2] === "\n") {
+                        i += 3;
+                        continue;
                     }
-                    continue;
+                    if (nxt === '"' || nxt === "\\" || nxt === "$" || nxt === "`") {
+                        out += nxt;
+                        winOut += nxt;
+                        i += 2;
+                        continue;
+                    }
                 }
-                if (ch === "\\" && pos + 1 < len && text[pos + 1] !== "\n" && text[pos + 1] !== "\r") {
-                    pos += 2;
-                    continue;
-                }
+                out += rawSlice[i];
+                winOut += rawSlice[i];
+                i += 1;
+            }
+            if (i < n && rawSlice[i] === '"')
+                i += 1;
+            continue;
+        }
+        if (ch === "`") {
+            hadQuotes = true;
+            i += 1;
+            while (i < n && rawSlice[i] !== "`") {
+                out += rawSlice[i];
+                winOut += rawSlice[i];
+                i += 1;
+            }
+            if (i < n && rawSlice[i] === "`")
+                i += 1;
+            continue;
+        }
+        if (ch === "\\" && i + 1 < n) {
+            if (rawSlice[i + 1] === "\n") {
+                i += 2;
+                continue;
+            }
+            if (rawSlice[i + 1] === "\r" && i + 2 < n && rawSlice[i + 2] === "\n") {
+                i += 3;
+                continue;
+            }
+            out += rawSlice[i + 1];
+            winOut += ch + rawSlice[i + 1];
+            i += 2;
+            continue;
+        }
+        out += ch;
+        winOut += ch;
+        i += 1;
+    }
+    return {
+        decoded: out,
+        winDecoded: winOut,
+        hadQuotes,
+        open: wrap.open,
+        close: wrap.close,
+        quoted: wrap.quoted,
+    };
+}
+function isCurlCommandWord(info) {
+    for (const candidate of [info.decoded, info.winDecoded]) {
+        let val = candidate.trim();
+        if (!val || val.includes("://"))
+            continue;
+        const eqIdx = val.indexOf("=");
+        if (eqIdx > 0 && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(val.slice(0, eqIdx))) {
+            val = val.slice(eqIdx + 1).trim();
+            if (!val || val.includes("://"))
+                continue;
+        }
+        const slashIdx = Math.max(val.lastIndexOf("/"), val.lastIndexOf("\\"));
+        const base = (slashIdx >= 0 ? val.slice(slashIdx + 1) : val).toLowerCase();
+        if (base === "curl" || base === "curl.exe")
+            return true;
+    }
+    return false;
+}
+function tokenizeShellSegment(text, segStart, segEnd) {
+    const tokens = [];
+    let pos = segStart;
+    while (pos < segEnd) {
+        while (pos < segEnd) {
+            const c = text[pos];
+            if (c === " " || c === "\t") {
                 pos += 1;
+                continue;
             }
-            if (pos > tokStart)
-                tokens.push({ start: tokStart, end: pos, raw: text.slice(tokStart, pos) });
+            if (c === "\\" && pos + 1 < segEnd && (text[pos + 1] === "\n" || (text[pos + 1] === "\r" && pos + 2 < segEnd && text[pos + 2] === "\n"))) {
+                pos += text[pos + 1] === "\r" ? 3 : 2;
+                continue;
+            }
+            break;
         }
-        const pushArg = (kind, valStart, valEnd) => {
+        if (pos >= segEnd)
+            break;
+        const c0 = text[pos];
+        if (c0 === "\n" || c0 === "\r" || c0 === ";" || c0 === "|" || c0 === "&" || c0 === "(" || c0 === ")") {
+            tokens.push({ sep: true, start: pos, end: pos + 1, raw: c0 });
+            pos += 1;
+            continue;
+        }
+        const tokStart = pos;
+        const quotedSpans = [];
+        while (pos < segEnd) {
+            const ch = text[pos];
+            if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")")
+                break;
+            // ANSI-C $'...'
+            if (ch === "$" && pos + 1 < segEnd && text[pos + 1] === "'") {
+                const innerStart = pos + 2;
+                pos += 2;
+                while (pos < segEnd && text[pos] !== "\n" && text[pos] !== "\r") {
+                    if (text[pos] === "\\" && pos + 1 < segEnd) {
+                        pos += 2;
+                        continue;
+                    }
+                    if (text[pos] === "'") {
+                        quotedSpans.push({ innerStart, innerEnd: pos });
+                        pos += 1;
+                        break;
+                    }
+                    pos += 1;
+                }
+                continue;
+            }
+            // JSON-escaped quoted span \"...\" or \'...\'
+            if (ch === "\\" && pos + 1 < segEnd && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
+                const q = text[pos + 1];
+                let foundClose = -1;
+                for (let j = pos + 2; j < segEnd && text[j] !== "\n" && text[j] !== "\r"; j++) {
+                    if (text[j] === "\\" && j + 1 < segEnd && text[j + 1] === q) {
+                        foundClose = j;
+                        break;
+                    }
+                    if (text[j] === "\\" && j + 1 < segEnd)
+                        j += 1;
+                }
+                if (foundClose >= 0) {
+                    quotedSpans.push({ innerStart: pos + 2, innerEnd: foundClose });
+                    pos = foundClose + 2;
+                    continue;
+                }
+                pos += 2;
+                continue;
+            }
+            if (ch === '"' || ch === "'" || ch === "`") {
+                const q = ch;
+                const innerStart = pos + 1;
+                pos += 1;
+                while (pos < segEnd && text[pos] !== "\n" && text[pos] !== "\r") {
+                    if (q === '"' && text[pos] === "\\" && pos + 1 < segEnd) {
+                        if (text[pos + 1] === "\r" && pos + 2 < segEnd && text[pos + 2] === "\n") {
+                            pos += 3;
+                            continue;
+                        }
+                        pos += 2;
+                        continue;
+                    }
+                    if (text[pos] === q) {
+                        quotedSpans.push({ innerStart, innerEnd: pos });
+                        pos += 1;
+                        break;
+                    }
+                    pos += 1;
+                }
+                continue;
+            }
+            if (ch === "\\" && pos + 1 < segEnd) {
+                if (text[pos + 1] === "\r" && pos + 2 < segEnd && text[pos + 2] === "\n") {
+                    pos += 3;
+                    continue;
+                }
+                pos += 2;
+                continue;
+            }
+            pos += 1;
+        }
+        if (pos > tokStart) {
+            const raw = text.slice(tokStart, pos);
+            const info = decodeShellWord(raw);
+            tokens.push({ sep: false, start: tokStart, end: pos, raw, quotedSpans, ...info });
+        }
+    }
+    return tokens;
+}
+function mightContainCurl(text) {
+    return /c(?:\\\r?\n|[^a-z\r\n]){0,6}u(?:\\\r?\n|[^a-z\r\n]){0,6}r(?:\\\r?\n|[^a-z\r\n]){0,6}l/i.test(text);
+}
+/**
+ * Linear-time O(n) shell-aware parser for `curl` commands (bare, path-invoked, quoted,
+ * escaped such as `\curl`, `c"u"rl`, `/usr/bin/'curl'`, `C:\Windows\System32\curl.exe`,
+ * or nested inside `sh -c '...'` / JSON strings / inline code backticks).
+ * Restores POSIX shell quoting/escaping on every option and argument FIRST, then inspects
+ * ALL `-b`, bundled `-sLb`, attached `-bsid=...` / `"-bsid=..."`, `--cookie`, `-u`, and
+ * `--user` arguments within each command.
+ */
+function findCurlOptionArgs(text) {
+    if (!text || !mightContainCurl(text))
+        return [];
+    const results = [];
+    const scanRange = (rangeStart, rangeEnd, depth) => {
+        const tokens = tokenizeShellSegment(text, rangeStart, rangeEnd);
+        const pushArg = (kind, valStart, valEnd, decodedVal, rawInfo, attachedFlagPrefix) => {
             if (valEnd <= valStart)
                 return;
-            const rawSlice = text.slice(valStart, valEnd);
-            const wrap = detectTokenQuoteWrapper(rawSlice);
             results.push({
                 kind,
                 valStart,
                 valEnd,
-                open: wrap.open,
-                close: wrap.close,
-                rawVal: wrap.inner.trim(),
-                quoted: wrap.quoted,
+                open: rawInfo.open,
+                close: rawInfo.close,
+                rawVal: decodedVal.trim(),
+                winVal: (rawInfo.winDecoded || decodedVal).trim(),
+                quoted: rawInfo.hadQuotes || rawInfo.quoted,
+                attachedFlagPrefix: attachedFlagPrefix || "",
             });
         };
-        for (let t = 0; t < tokens.length; t++) {
-            const tok = tokens[t];
-            if (tok.raw === "--")
-                break;
-            if (tok.raw === "--cookie") {
-                if (t + 1 < tokens.length) {
-                    const next = tokens[++t];
-                    pushArg("cookie", next.start, next.end);
-                }
+        const pushHeaderArg = (valStart, valEnd, decodedVal, rawInfo, attachedFlagPrefix) => {
+            const m = String(decodedVal || "").trim().match(/^([A-Za-z0-9_-]+)\s*:\s*([\s\S]+)$/);
+            if (!m)
+                return;
+            const hdrName = m[1].toLowerCase();
+            const hdrVal = m[2].trim();
+            if (!hdrVal)
+                return;
+            if (hdrName === "cookie" || hdrName === "set-cookie") {
+                results.push({
+                    kind: "header-cookie",
+                    headerName: m[1],
+                    isSetCookie: hdrName === "set-cookie",
+                    valStart,
+                    valEnd,
+                    open: rawInfo.open,
+                    close: rawInfo.close,
+                    rawVal: hdrVal,
+                    winVal: hdrVal,
+                    quoted: true,
+                    attachedFlagPrefix: attachedFlagPrefix || "",
+                });
+            }
+            else if (hdrName === "authorization" || hdrName === "proxy-authorization" || /^x-[a-z0-9_-]*(?:auth|token|secret|key|session|cookie|sign|signature)[a-z0-9_-]*$/i.test(hdrName)) {
+                results.push({
+                    kind: "header-auth",
+                    headerName: m[1],
+                    valStart,
+                    valEnd,
+                    open: rawInfo.open,
+                    close: rawInfo.close,
+                    rawVal: hdrVal,
+                    winVal: hdrVal,
+                    quoted: true,
+                    attachedFlagPrefix: attachedFlagPrefix || "",
+                });
+            }
+        };
+        let i = 0;
+        while (i < tokens.length) {
+            const tok = tokens[i];
+            if (tok.sep) {
+                i += 1;
                 continue;
             }
-            if (/^--cookie=/i.test(tok.raw)) {
-                pushArg("cookie", tok.start + 9, tok.end);
-                continue;
-            }
-            if (tok.raw === "--user") {
-                if (t + 1 < tokens.length) {
-                    const next = tokens[++t];
-                    pushArg("user", next.start, next.end);
-                }
-                continue;
-            }
-            if (/^--user=/i.test(tok.raw)) {
-                pushArg("user", tok.start + 7, tok.end);
-                continue;
-            }
-            if (tok.raw.length >= 2 && tok.raw[0] === "-" && tok.raw[1] !== "-") {
-                for (let i = 1; i < tok.raw.length; i++) {
-                    const opt = tok.raw[i];
-                    if (opt === "b" || opt === "u") {
-                        const kind = opt === "b" ? "cookie" : "user";
-                        if (i + 1 < tok.raw.length) {
-                            let vStart = tok.start + i + 1;
-                            const tail = tok.raw.slice(i + 1);
-                            if (tail.startsWith("=") && (tail.length > 1) && (/^=(?:\\?["'`]|[^=\s]+=|[^:\s]*:)/.test(tail)))
-                                vStart += 1;
-                            pushArg(kind, vStart, tok.end);
+            // Descend into quoted strings / inline code that wrap a shell command (e.g. `sh -c '...'`,
+            // JSON `{"cmd": "..."}` / `{"cmd":"..."}`, `["curl ..."]`, or backtick `` `curl ...` ``).
+            if (depth < 2 && Array.isArray(tok.quotedSpans) && tok.quotedSpans.length > 0 && !isCurlCommandWord(tok)) {
+                let descended = false;
+                for (const span of tok.quotedSpans) {
+                    if (span.innerEnd > span.innerStart + 3) {
+                        const sub = text.slice(span.innerStart, span.innerEnd);
+                        if (/\s/.test(sub) && mightContainCurl(sub)) {
+                            scanRange(span.innerStart, span.innerEnd, depth + 1);
+                            descended = true;
                         }
-                        else if (t + 1 < tokens.length) {
-                            const next = tokens[++t];
-                            pushArg(kind, next.start, next.end);
-                        }
-                        break;
-                    }
-                    if (CURL_SHORT_OPTS_WITH_ARG.has(opt)) {
-                        if (i + 1 === tok.raw.length && t + 1 < tokens.length)
-                            t += 1;
-                        break;
                     }
                 }
+                if (descended) {
+                    i += 1;
+                    continue;
+                }
             }
+            if (!isCurlCommandWord(tok)) {
+                i += 1;
+                continue;
+            }
+            // Collect all tokens belonging to this single `curl` command until the next command separator.
+            let t = i + 1;
+            while (t < tokens.length && !tokens[t].sep) {
+                const cur = tokens[t];
+                const arg = cur.decoded;
+                if (arg === "--") {
+                    t += 1;
+                    while (t < tokens.length && !tokens[t].sep)
+                        t += 1;
+                    break;
+                }
+                if (arg === "--cookie") {
+                    if (t + 1 < tokens.length && !tokens[t + 1].sep) {
+                        const next = tokens[++t];
+                        pushArg("cookie", next.start, next.end, next.decoded, next, "");
+                    }
+                    t += 1;
+                    continue;
+                }
+                if (/^--cookie=/i.test(arg)) {
+                    const val = arg.slice(9);
+                    pushArg("cookie", cur.start, cur.end, val, { open: cur.open, close: cur.close, hadQuotes: cur.hadQuotes, quoted: cur.quoted, winDecoded: val }, "--cookie=");
+                    t += 1;
+                    continue;
+                }
+                if (arg === "--user") {
+                    if (t + 1 < tokens.length && !tokens[t + 1].sep) {
+                        const next = tokens[++t];
+                        pushArg("user", next.start, next.end, next.decoded, next, "");
+                    }
+                    t += 1;
+                    continue;
+                }
+                if (/^--user=/i.test(arg)) {
+                    const val = arg.slice(7);
+                    pushArg("user", cur.start, cur.end, val, { open: cur.open, close: cur.close, hadQuotes: cur.hadQuotes, quoted: cur.quoted, winDecoded: val }, "--user=");
+                    t += 1;
+                    continue;
+                }
+                if (arg === "--header") {
+                    if (t + 1 < tokens.length && !tokens[t + 1].sep) {
+                        const next = tokens[++t];
+                        pushHeaderArg(next.start, next.end, next.decoded, next, "");
+                    }
+                    t += 1;
+                    continue;
+                }
+                if (/^--header=/i.test(arg)) {
+                    const val = arg.slice(9);
+                    pushHeaderArg(cur.start, cur.end, val, { open: cur.open, close: cur.close, hadQuotes: cur.hadQuotes, quoted: cur.quoted, winDecoded: val }, "--header=");
+                    t += 1;
+                    continue;
+                }
+                if (arg.length >= 2 && arg[0] === "-" && arg[1] !== "-") {
+                    for (let k = 1; k < arg.length; k++) {
+                        const opt = arg[k];
+                        if (opt === "b" || opt === "u" || opt === "H") {
+                            const kind = opt === "b" ? "cookie" : (opt === "u" ? "user" : "header");
+                            if (k + 1 < arg.length) {
+                                let tail = arg.slice(k + 1);
+                                let prefix = arg.slice(0, k + 1);
+                                if (kind !== "header" && tail.startsWith("=") && tail.length > 1 && (/^=(?:[^=\s]+=|[^:\s]*:)/.test(tail) || cur.hadQuotes)) {
+                                    tail = tail.slice(1);
+                                    prefix += "=";
+                                }
+                                if (kind === "header")
+                                    pushHeaderArg(cur.start, cur.end, tail, { open: cur.open, close: cur.close, hadQuotes: cur.hadQuotes, quoted: cur.quoted, winDecoded: tail }, prefix);
+                                else
+                                    pushArg(kind, cur.start, cur.end, tail, { open: cur.open, close: cur.close, hadQuotes: cur.hadQuotes, quoted: cur.quoted, winDecoded: tail }, prefix);
+                            }
+                            else if (t + 1 < tokens.length && !tokens[t + 1].sep) {
+                                const next = tokens[++t];
+                                if (kind === "header")
+                                    pushHeaderArg(next.start, next.end, next.decoded, next, "");
+                                else
+                                    pushArg(kind, next.start, next.end, next.decoded, next, "");
+                            }
+                            break;
+                        }
+                        if (CURL_SHORT_OPTS_WITH_ARG.has(opt)) {
+                            if (k + 1 === arg.length && t + 1 < tokens.length && !tokens[t + 1].sep)
+                                t += 1;
+                            break;
+                        }
+                    }
+                }
+                t += 1;
+            }
+            i = t;
         }
-        curlRe.lastIndex = Math.max(pos, afterBinPos);
-        m = curlRe.exec(text);
-    }
+    };
+    scanRange(0, text.length, 0);
+    results.sort((a, b) => a.valStart - b.valStart || b.valEnd - a.valEnd);
     return results;
 }
 function redactCurlOptions(text) {
@@ -806,9 +1058,12 @@ function redactCurlOptions(text) {
         if (hit.valStart < cursor)
             continue;
         if (hit.kind === "cookie") {
-            if (!hit.rawVal || isPlainCookieJarPath(hit.rawVal, hit.quoted))
+            if (!hit.rawVal || isPlainCookieJarPath(hit.rawVal, hit.quoted) || isPlainCookieJarPath(hit.winVal || "", hit.quoted))
                 continue;
-            out += text.slice(cursor, hit.valStart) + hit.open + REDACTED_TEXT + hit.close;
+            const replacement = hit.attachedFlagPrefix
+                ? (hit.open && hit.close ? `${hit.open}${hit.attachedFlagPrefix}${REDACTED_TEXT}${hit.close}` : `${hit.attachedFlagPrefix}${REDACTED_TEXT}`)
+                : `${hit.open}${REDACTED_TEXT}${hit.close}`;
+            out += text.slice(cursor, hit.valStart) + replacement;
             cursor = hit.valEnd;
         }
         else if (hit.kind === "user") {
@@ -816,7 +1071,21 @@ function redactCurlOptions(text) {
             if (colonIdx < 0 || colonIdx === hit.rawVal.length - 1)
                 continue;
             const userPart = hit.rawVal.slice(0, colonIdx);
-            out += text.slice(cursor, hit.valStart) + hit.open + `${userPart}:${REDACTED_TEXT}` + hit.close;
+            const masked = `${userPart}:${REDACTED_TEXT}`;
+            const replacement = hit.attachedFlagPrefix
+                ? (hit.open && hit.close ? `${hit.open}${hit.attachedFlagPrefix}${masked}${hit.close}` : `${hit.attachedFlagPrefix}${masked}`)
+                : `${hit.open}${masked}${hit.close}`;
+            out += text.slice(cursor, hit.valStart) + replacement;
+            cursor = hit.valEnd;
+        }
+        else if (hit.kind === "header-cookie" || hit.kind === "header-auth") {
+            if (!hit.rawVal || hit.rawVal === REDACTED_TEXT)
+                continue;
+            const masked = `${hit.headerName}: ${REDACTED_TEXT}`;
+            const replacement = hit.attachedFlagPrefix
+                ? (hit.open && hit.close ? `${hit.open}${hit.attachedFlagPrefix}${masked}${hit.close}` : `${hit.attachedFlagPrefix}${masked}`)
+                : `${hit.open}${masked}${hit.close}`;
+            out += text.slice(cursor, hit.valStart) + replacement;
             cursor = hit.valEnd;
         }
     }
@@ -1054,10 +1323,21 @@ function scanSecrets(text) {
     CLI_USER_CRED_REDACT.lastIndex = 0;
     let cookieBlocked = false;
     let userBlocked = false;
+    let headerAuthBlocked = false;
     for (const hit of findCurlOptionArgs(text)) {
         if (hit.kind === "cookie") {
-            if (hit.rawVal && !isPlainCookieJarPath(hit.rawVal, hit.quoted) && !isCookieHeaderSafe(hit.rawVal, false)) {
+            if (hit.rawVal && !isPlainCookieJarPath(hit.rawVal, hit.quoted) && !isPlainCookieJarPath(hit.winVal || "", hit.quoted) && !isCookieHeaderSafe(hit.rawVal, false)) {
                 cookieBlocked = true;
+            }
+        }
+        else if (hit.kind === "header-cookie") {
+            if (hit.rawVal && !isCookieHeaderSafe(hit.rawVal, hit.isSetCookie === true)) {
+                cookieBlocked = true;
+            }
+        }
+        else if (hit.kind === "header-auth") {
+            if (hit.rawVal && !isHeaderItemPlaceholder(hit.rawVal, hit.headerName || "")) {
+                headerAuthBlocked = true;
             }
         }
         else if (hit.kind === "user") {
@@ -1071,6 +1351,8 @@ function scanSecrets(text) {
     }
     if (userBlocked)
         blockers.push("疑似包含命令行明文账号密码（-u/--user）");
+    if (headerAuthBlocked)
+        blockers.push("疑似包含明文认证请求头（-H/--header），请改用占位符");
     if (!cookieBlocked) {
         CLI_COOKIE_REDACT.lastIndex = 0;
         let cookieMatch = CLI_COOKIE_REDACT.exec(text);

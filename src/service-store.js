@@ -106,20 +106,22 @@ function scrubRawSavedState(saved) {
         if (dirty)
             nextSaved = { ...nextSaved, jobs };
     }
-    if (Array.isArray(nextSaved.pendingTombstones)) {
-        let tombDirty = false;
-        const migrated = nextSaved.pendingTombstones.map(entry => {
-            if (entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.id === "string" && (0, lint_js_1.isSensitiveSkillId)(entry.id)) {
-                tombDirty = true;
-                return entry.scope === "remote"
-                    ? { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at, scope: "remote" }
-                    : { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at };
+    for (const field of ["pendingTombstones", "pendingSharedPurges"]) {
+        if (Array.isArray(nextSaved[field])) {
+            let tombDirty = false;
+            const migrated = nextSaved[field].map(entry => {
+                if (entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.id === "string" && (0, lint_js_1.isSensitiveSkillId)(entry.id)) {
+                    tombDirty = true;
+                    return entry.scope === "remote"
+                        ? { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at, scope: "remote" }
+                        : { idHash: (0, model_js_1.tombstoneHashFor)(entry.id), at: entry.at };
+                }
+                return entry;
+            });
+            if (tombDirty) {
+                nextSaved = { ...nextSaved, [field]: migrated };
+                dirty = true;
             }
-            return entry;
-        });
-        if (tombDirty) {
-            nextSaved = { ...nextSaved, pendingTombstones: migrated };
-            dirty = true;
         }
     }
     return { value: nextSaved, dirty };
@@ -145,7 +147,7 @@ function scrubRawSavedLibrary(saved) {
     });
     return { value: dirty ? { ...saved, skills } : saved, dirty };
 }
-async function open() {
+async function open(options = {}) {
     if (runtime_js_1.ctx.state)
         return runtime_js_1.ctx.state;
     runtime_js_1.ctx.store = await Tools.Storage.dataStore.open({
@@ -172,12 +174,14 @@ async function open() {
     runtime_js_1.ctx.spaceOverflowDropped = [];
     runtime_js_1.ctx.spaceTombstones = new Map();
     let postScrubDirty = false;
-    if (Array.isArray(loadedState.pendingTombstones)) {
+    const loadPendingList = (items, forceScope) => {
+        if (!Array.isArray(items))
+            return;
         const cutoff = Date.now() - model_js_1.SPACE_TOMBSTONE_TTL_MS;
-        for (const item of loadedState.pendingTombstones) {
+        for (const item of items) {
             if (!item || typeof item.at !== "number" || item.at < cutoff)
                 continue;
-            const scope = item.scope === "remote" ? "remote" : "all";
+            const scope = forceScope || (item.scope === "remote" ? "remote" : "all");
             if ((0, model_js_1.isTombstoneHash)(item.idHash)) {
                 (0, model_js_1.setTombstone)(runtime_js_1.ctx.spaceTombstones, item.idHash, item.at, scope);
             }
@@ -192,7 +196,9 @@ async function open() {
                 }
             }
         }
-    }
+    };
+    loadPendingList(loadedState.pendingTombstones, "");
+    loadPendingList(loadedState.pendingSharedPurges, "remote");
     runtime_js_1.ctx.catalogLogged = false;
     await (0, runtime_js_1.ensureDeviceContext)();
     for (const job of loadedState.jobs) {
@@ -307,7 +313,8 @@ async function open() {
         runtime_js_1.ctx.catalogLogged = false;
         (0, logger_js_1.logInfo)("store", "wrote", { key: "library", skills: runtime_js_1.ctx.library.skills.length, bytes: libJson.length });
     }
-    await (0, sync_js_1.runSpaceSync)();
+    if (!options.skipSpaceSync)
+        await (0, sync_js_1.runSpaceSync)(options.skipSpacePush ? { skipPush: true } : undefined);
     return loadedState;
 }
 function requireLibrary() {

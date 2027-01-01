@@ -1,13 +1,13 @@
-# Operit2 Skill Distiller（经验沉淀器）· v1.1.6
+# Operit2 Skill Distiller（经验沉淀器）· v1.1.7
 
 > 仿 Hermes Agent 记忆沉淀与用中进化机制：在 Operit2 中自动观察任务轨迹、识别高价值信号、派子代理复盘并维护插件内置 Skill 库，让 AI 越用越顺手。
 
 | 项目 | 说明 |
 | --- | --- |
-| 最新版本 | **v1.1.6**（`com.operit2.skill_distiller`，`installation_scope: space`，API `2.0.1`） |
+| 最新版本 | **v1.1.7**（`com.operit2.skill_distiller`，`installation_scope: space`，API `2.0.1`） |
 | 项目仓库 | https://github.com/OMOX563/operit-skill-distiller |
-| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.1.6 |
-| 插件成品 | `dist/skill_distiller-v1.1.6.toolpkg`（插件商店搜索「经验沉淀器」/「Skill Distiller」） |
+| 最新 Release | https://github.com/OMOX563/operit-skill-distiller/releases/tag/v1.1.7 |
+| 插件成品 | `dist/skill_distiller-v1.1.7.toolpkg`（插件商店搜索「经验沉淀器」/「Skill Distiller」） |
 | 配套文档 | [安装说明（中文 / AI 可执行）](INSTALL.md) ・ [Install Guide (EN)](INSTALL.en.md) ・ [English README](README.en.md) |
 | 配套文件 | 元技能 [`SKILL.md`](SKILL.md)（`skill_creator`） ・ 整理工作流 [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) |
 
@@ -41,7 +41,7 @@ Reuse（智能复用）
 
 | 组件 | 来源 | 必需 | 缺失影响 |
 | --- | --- | --- | --- |
-| 插件 `skill_distiller-v1.1.6.toolpkg` | Release / 插件商店 | **必需** | 无任何功能 |
+| 插件 `skill_distiller-v1.1.7.toolpkg` | Release / 插件商店 | **必需** | 无任何功能 |
 | 配套元技能 `SKILL.md`（`skill_creator`） | [`SKILL.md`](SKILL.md) | **必需** | 子代理退回内嵌精简规则，质量明显下降 |
 | 官方子代理插件 `com.operit.subagents ≥ 0.1.7` | 插件商店 / 包管理 | **必需** | 无法派发复盘子代理，任务最终 `failed` |
 | 每周整理工作流（Curator） | [`workflows/skill-library-weekly-curator.json`](workflows/skill-library-weekly-curator.json) | 推荐 | 仅少每周日 04:00 自动整理，仍可手动整理 |
@@ -50,7 +50,7 @@ Reuse（智能复用）
 
 1. 确认已安装并启用 `com.operit.subagents ≥ 0.1.7`。
 2. 安装元技能：将 `SKILL.md` 放到 `<skills_dir>/skill_creator/SKILL.md` 并设为 `visible true`。
-3. 导入并启用 `skill_distiller-v1.1.6.toolpkg`。
+3. 导入并启用 `skill_distiller-v1.1.7.toolpkg`。
 4. 验收：调用 `skill_distill_status` 返回 `config`；工具箱出现 **「经验沉淀技能库」**。
 
 > **交给 AI 自动安装**：把 [`INSTALL.md`](INSTALL.md) 直接发给 Operit2 的 AI，说「按这份安装说明帮我安装」。
@@ -110,14 +110,16 @@ Reuse（智能复用）
 本仓库已纳入模块化源码（`src/`，其中 `service` 按职责平铺拆分为 `service-runtime`/`service-traces`/`service-sync`/`service-store`/`service-library`/`service-scheduler`/`service.js`，全包仅使用 `./` 同级相对引用以兼容 Operit2 VFS 加载器）、自动化安全与 Hermes 闭环测试（`tests/`）及强制门禁打包脚本（`scripts/pack.py`）：
 
 ```bash
-node tests/run.mjs       # 运行 40 组安全对抗、Hermes 学习闭环与空间同步安全测试
+node tests/run.mjs       # 运行 41 组安全对抗、Hermes 学习闭环与空间同步安全测试
 node scripts/check.mjs   # 校验 manifest、METADATA（14 工具 / 9 环境变量）与钩子/UI 注册
-python scripts/pack.py   # 自动执行上述全部门禁检查，全部通过后生成 dist/skill_distiller-v1.1.6.toolpkg
+python scripts/pack.py   # 自动执行上述全部门禁检查，全部通过后生成 dist/skill_distiller-v1.1.7.toolpkg
 ```
 
 ---
 
 ## 版本记录
+
+- **v1.1.7**：针对安全审核 6 项深度加固——移除共享副本流程中跳过非原子自动推送（含冷启动 `open` 与循环重读），保证移除流程的每次共享写入均执行原子版本校验（`expectedVersion` / `edit` / `apply` CAS），遇并发冲突自动重读并合并重试；迁移到 `Tools.Storage.objects` 后自动清理旧共享文件 `skill-library.json`，且确认移除共享副本时校验原处旧文件不再残留目标副本后才回报成功（清除/校验失败时 fail-closed）；确认移除共享副本时严格只处理共享副本、绝不自动覆盖或发布本机版本，各设备同名本机内容完整保留（发布本机版本需另行保存）；共享副本移除记录独立存放在顶层 `sharedPurged` 字段（与 `pendingSharedPurges`），老版本设备（`≤ v1.1.5`）完全忽略不会误删本机副本，同时兼容迁移 `v1.1.6` 遗留条目；升级 O(n) POSIX shell 参数解析器，先按单双引号、ANSI-C `$'...'`、反斜杠转义、行续行及 JSON/子 shell 包装还原 `curl` 命令名与选项（`"-b"`、`-\b`、`-""b`、`"-sLb"`、`--'cookie'`、`"-H"` 等），再逐项检查并遮盖 Cookie/认证内容；自动/手动复盘排队时记录本轮结束消息位置（消息 ID + 时间戳 + 非可逆 SHA-256 尾部指纹），延迟生成摘录与子代理翻页均严格限制在该位置之前，彻底隔绝后续新轮次消息。
 
 - **v1.1.6**：针对安全审核 6 项深度加固——共享副本移除记录限定为 `scope: "remote"` 仅作用于共享副本，跨设备合并时严格保留未经确认的本机副本（且不回推覆盖共享移除记录）；读取共享空间失败时删除本机技能仅删除本机副本、不写入墓碑，恢复同步后同名共享副本仍须另行确认；共享副本移除改用共享端原子版本校验写入（优先 `Tools.Storage.objects` `expectedVersion` CAS，其次单次 `Tools.Files.edit`/`apply`/`create` CAS，缺失原子接口时 fail-closed），遇并发冲突自动重读并合并重试；确认共享写入成功后才把本次移除记录持久化到本机（共享写失败绝不提前落盘，杜绝本机撤销失败导致重启误删）；扩展 `curl` 解析器识别绝对与相对路径调用（`/usr/bin/curl`、`./curl`、`../bin/curl`、`~/bin/curl`、`C:\Windows\System32\curl.exe`、带引号路径及内联代码/JSON），在保存与复盘全链路逐项检查并脱敏 Cookie 参数；YAML 1.2 frontmatter 解析器支持下一行独立缩进的中文别名（`*默认作者` 等）直走现有别名解析流程，固化 40 组自动化门禁测试。
 
